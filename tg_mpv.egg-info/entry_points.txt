@@ -1,0 +1,2 @@
+[console_scripts]
+tg-mpv = tg_mpv.cli:main

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tg-mpv"
+version = "0.1.0"
+description = "Stream Telegram videos (found via a Telegram bot) directly into mpv without downloading them first"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "quillai mohammed eisa" }]
+keywords = ["telegram", "mpv", "streaming", "cli", "telethon"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Communications :: Chat",
+]
+dependencies = [
+    "telethon>=1.44",
+    "aiohttp>=3.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.urls]
+Homepage = "https://github.com/quillai-dev/tg-mpv"
+
+[project.scripts]
+tg-mpv = "tg_mpv.cli:main"
+
+[tool.setuptools]
+packages = ["tg_mpv"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
