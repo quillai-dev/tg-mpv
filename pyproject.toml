@@ -8,13 +8,13 @@ version = "0.1.0"
 description = "Stream Telegram videos (found via a Telegram bot) directly into mpv without downloading them first"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
-authors = [{ name = "quillai mohammed eisa" }]
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "Mohammed Eisa", email = "mohammed.eisa@quillai.dev" }]
 keywords = ["telegram", "mpv", "streaming", "cli", "telethon"]
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -35,6 +35,8 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/quillai-dev/tg-mpv"
+Repository = "https://github.com/quillai-dev/tg-mpv"
+Issues = "https://github.com/quillai-dev/tg-mpv/issues"
 
 [project.scripts]
 tg-mpv = "tg_mpv.cli:main"

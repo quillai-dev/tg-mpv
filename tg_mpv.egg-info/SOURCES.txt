@@ -1,7 +1,9 @@
+LICENSE
 README.md
 pyproject.toml
 tests/test_config.py
 tests/test_media_detection.py
+tests/test_pagination.py
 tests/test_range_parsing.py
 tests/test_server_http.py
 tg_mpv/__init__.py

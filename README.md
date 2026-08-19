@@ -1,5 +1,7 @@
 # tg-mpv
 
+**Author:** Mohammed Eisa ([quillai](https://github.com/quillai-dev)) · **Repo:** <https://github.com/quillai-dev/tg-mpv> · **License:** GPL-3.0-or-later
+
 Search for video content through a Telegram bot (by default `@weeceebot`) and
 play the result directly in `mpv` — **without ever downloading the whole
 file to disk first.**
@@ -68,7 +70,7 @@ client's backpressure — nothing is buffered in memory beyond a handful of
 | `cli.py` | Argument parsing, orchestration, error → exit-code mapping |
 | `config.py` | Environment variables, optional TOML file, XDG paths |
 | `telegram.py` | Telethon client, login/session lifecycle |
-| `bot.py` | Generic bot conversation adapter (query → buttons → media) |
+| `bot.py` | Multi-bot adapter registry, generic LOAD_MORE pagination, query → buttons → media |
 | `media.py` | MIME/attribute-based video detection & metadata |
 | `server.py` | Localhost aiohttp server, `Range` header parsing, HTTP semantics |
 | `stream.py` | `Range` → Telegram `iter_download` translation, small chunk cache |
@@ -97,7 +99,7 @@ No Flask/Django/FastAPI, no database, no Docker, no background daemon.
 ## Installation
 
 ```bash
-git clone https://github.com/quillai-dev/tg-mpv 
+git clone https://github.com/quillai-dev/tg-mpv.git
 cd tg-mpv
 python3 -m pip install -e .
 ```
@@ -213,7 +215,7 @@ Typical session:
 $ tg-mpv "Some Movie 2023"
 Searching @weeceebot for: Some Movie 2023
 
-Options:
+Results:
   [1] Some Movie (2023) 1080p
   [2] Some Movie (2023) 720p
 Select: 1
@@ -230,6 +232,51 @@ Launching mpv...
 `mpv` opens and plays immediately; seeking forward/backward works like a
 normal local file, but nothing beyond what you've watched/sought to is ever
 fetched or stored.
+
+### Choosing a bot
+
+By default tg-mpv talks to `@weeceebot`. Pass `--bot` to use a different
+bot instead (also settable via `TG_MPV_BOT`):
+
+```bash
+tg-mpv --bot @weeceebot "Mr Robot"
+tg-mpv --bot @anotherbot "Mr Robot"
+```
+
+Bots without a dedicated adapter automatically fall back to a generic,
+pattern-based adapter -- no code changes needed to try a new bot.
+
+### Pagination ("Load More")
+
+When a bot returns more results than fit in one message (e.g. "10 of 46"),
+tg-mpv detects the pagination control generically -- by button text
+patterns (in several languages), callback data hints, and visible
+result-count text -- not by hardcoding one bot's exact button string.
+Loading more accumulates onto the existing list rather than replacing it:
+
+```
+Results:
+  [1] S04E01
+  [2] S04E02
+  ...
+  [10] S04E10
+  [n] Load more
+  [q] Quit
+Select: n
+
+Results:
+  [1] S04E01
+  ...
+  [20] S04E20
+  [n] Load more
+  [q] Quit
+Select: 17
+```
+
+`[n] Load more` disappears automatically once the bot stops offering a
+pagination button (e.g. `46/46`), and duplicate results are never added
+when paginating. There is no `[b] Back` option, since the underlying bot
+workflow doesn't offer one.
 
 ### Debug mode
 
@@ -405,8 +452,15 @@ tg-mpv/
 ├── pyproject.toml
 └── README.md
 ```
+
 ## Author
-Quillai Mohammed Eisa Mohammed
+
+**Mohammed Eisa** — [quillai](https://github.com/quillai-dev)
+
+## Repository
+
+<https://github.com/quillai-dev/tg-mpv>
+
 ## License
 
-MIT
+GPL-3.0-or-later — see [LICENSE](LICENSE) for the full text.

@@ -1,13 +1,16 @@
-"""Generic Telegram bot interaction layer.
+"""Generic Telegram bot interaction layer, with pluggable bot-specific
+adapters and generic pagination ("Load More") support.
 
 This module isolates everything specific to talking to a search/media bot
 (such as @weeceebot) behind a small, generic abstraction:
 
-    query -> BotResult (text + buttons + media)
-    select(button) -> BotResult (follow-up text + buttons + media)
+    search(query)          -> BotResult (text + buttons + media)
+    classify_buttons(...)  -> (selectable ResultOptions, optional LOAD_MORE option)
+    select_result(...)     -> BotResult (follow-up after picking a result)
+    load_more(...)         -> BotResult (follow-up after paginating)
 
 It deliberately does NOT hardcode assumptions about the exact current UI of
-any particular bot. It works by:
+any particular bot:
 
   1. Sending a message to the bot.
   2. Listening for new incoming messages from that bot for a short,
@@ -15,15 +18,24 @@ any particular bot. It works by:
      a "searching..." notice, then results, etc).
   3. Extracting text, inline keyboard buttons, and playable media from the
      messages collected during that window.
+  4. Classifying each button as a normal selectable RESULT or as the
+     semantic LOAD_MORE action, using a combination of text patterns,
+     callback data hints, and result-count text found in the surrounding
+     message -- never a single hardcoded string.
 
-If the bot's workflow changes, only this module should need to change --
-the streaming engine (server.py / stream.py) operates purely on a Telethon
-media object once one has been selected, independent of how it was found.
+Multiple bots are supported via a small adapter registry
+(`get_bot_adapter`). Each bot gets a `BotAdapter` subclass; unknown bots
+fall back to the generic, pattern-based adapter. If the bot's workflow
+changes, only this module should need to change -- the streaming engine
+(server.py / stream.py) operates purely on a Telethon media object once one
+has been selected, independent of which bot found it or how pagination
+worked.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -52,6 +64,7 @@ class BotButton:
     col: int
     is_url: bool = False
     url: Optional[str] = None
+    data: Optional[bytes] = None  # callback_data, when present
 
     @property
     def selectable(self) -> bool:
@@ -84,8 +97,104 @@ class BotResult:
         return not self.messages
 
 
+@dataclass(frozen=True)
+class ResultOption:
+    """A selectable (or LOAD_MORE) button, tied to the message that owns it.
+
+    `identity` is a stable-ish key used for de-duplication when
+    accumulating paginated results: (chat_id, message_id, row, col). This
+    is stable across a single message's lifetime (including in-place
+    edits, since row/col only grow as more buttons are appended) and
+    naturally distinct across brand-new messages.
+    """
+
+    identity: tuple
+    button: BotButton
+    source_message: Message
+
+
+# --------------------------------------------------------------------------
+# Generic LOAD_MORE detection
+# --------------------------------------------------------------------------
+
+# Patterns that, on their own, confidently indicate a pagination control --
+# regardless of which bot sent it. Matched against normalized (lowercased,
+# punctuation/emoji stripped) button text.
+_STRONG_LOAD_MORE_PATTERNS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\bload\s*more\b",
+        r"\bmore\s*results?\b",
+        r"\bshow\s*more\b",
+        r"\bnext\s*results?\b",
+        r"\bnext\s*page\b",
+        r"^next$",
+        r"تحميل\s*المزيد",
+        r"عرض\s*المزيد",
+        r"المزيد\s*من\s*النتائج",
+    )
+]
+
+# Patterns that are ambiguous alone (e.g. a bare "More" could be a
+# "Settings" style menu, not pagination) and require a corroborating
+# signal -- a visible result-count/progress indicator in the surrounding
+# message text, or a pagination-flavored callback_data payload.
+_WEAK_LOAD_MORE_PATTERNS = [
+    re.compile(p, re.IGNORECASE) for p in (r"^more$", r"^المزيد$")
+]
+
+# A bare numeric range used as a button label, e.g. "11-20", commonly used
+# by bots as an implicit "go to the next page of results" control.
+_RANGE_BUTTON_RE = re.compile(r"^\s*\d+\s*-\s*\d+\s*$")
+
+# Result-count / progress indicators that can appear in message text, e.g.
+# "10 of 46", "10 من 46", "1-10 of 46", "10/46".
+_PROGRESS_RE = re.compile(r"(\d+)\s*(?:of|من|/)\s*(\d+)")
+
+# Hints inside callback_data payloads that suggest a pagination action.
+_CALLBACK_HINT_RE = re.compile(
+    r"\b(load_?more|next_?page|page_?\d+|offset_?\d+|more)\b", re.IGNORECASE
+)
+
+# Strips emoji/arrows/punctuation for text normalization, keeping Unicode
+# word characters (including Arabic letters) and whitespace.
+_NON_WORD_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def _normalize_button_text(text: str) -> str:
+    cleaned = _NON_WORD_RE.sub(" ", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def parse_progress(message_text: str) -> Optional[tuple[int, int]]:
+    """Best-effort extraction of a "loaded of total" indicator from bot
+    text, e.g. "عرض 10 من 46 نتيجة" -> (10, 46), or "10 of 46" -> (10, 46).
+
+    Returns None if no such pattern is found. This is used only as a
+    corroborating signal for ambiguous button text -- never as the sole
+    trigger for clicking a button.
+    """
+    match = _PROGRESS_RE.search(message_text or "")
+    if not match:
+        return None
+    try:
+        loaded, total = int(match.group(1)), int(match.group(2))
+    except ValueError:
+        return None
+    return loaded, total
+
+
 class BotAdapter:
-    """Stateful adapter for a single conversation with a Telegram bot."""
+    """Generic, pattern-based adapter for a conversation with a Telegram
+    bot. Used directly for unknown bots (as `GenericBotAdapter`), and
+    subclassed by bot-specific adapters that need extra, exact-match rules
+    (see `WeeCeeBotAdapter` below).
+    """
+
+    # Overridable by subclasses to add bot-specific exact-match rules
+    # without needing to touch the generic detection logic.
+    STRONG_LOAD_MORE_PATTERNS = _STRONG_LOAD_MORE_PATTERNS
+    WEAK_LOAD_MORE_PATTERNS = _WEAK_LOAD_MORE_PATTERNS
 
     def __init__(self, client: TelegramClient, bot_username: str) -> None:
         self._client = client
@@ -100,8 +209,8 @@ class BotAdapter:
     async def _collect_burst(self) -> list[Message]:
         """Collect a debounced burst of messages from the bot.
 
-        Listens for NewMessage / MessageEdited events from the bot entity
-        until QUIET_PERIOD_SECS pass without a new message, or MAX_WAIT_SECS
+        Listens for NewMessage events from the bot entity until
+        QUIET_PERIOD_SECS pass without a new message, or MAX_WAIT_SECS
         total elapses.
         """
         entity = await self._get_entity()
@@ -115,14 +224,12 @@ class BotAdapter:
         loop = asyncio.get_event_loop()
         deadline = loop.time() + MAX_WAIT_SECS
         try:
-            # Wait for at least one message (up to the hard ceiling).
             try:
                 first = await asyncio.wait_for(queue.get(), timeout=MAX_WAIT_SECS)
                 collected.append(first)
             except asyncio.TimeoutError:
                 return collected
 
-            # Then keep draining until quiet period elapses or deadline hit.
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
@@ -147,8 +254,15 @@ class BotAdapter:
             for col_idx, btn in enumerate(row):
                 is_url = isinstance(btn.button, KeyboardButtonUrl)
                 url = getattr(btn.button, "url", None) if is_url else None
+                data = (
+                    getattr(btn.button, "data", None)
+                    if isinstance(btn.button, KeyboardButtonCallback)
+                    else None
+                )
                 buttons.append(
-                    BotButton(text=btn.text, row=row_idx, col=col_idx, is_url=is_url, url=url)
+                    BotButton(
+                        text=btn.text, row=row_idx, col=col_idx, is_url=is_url, url=url, data=data
+                    )
                 )
         return buttons
 
@@ -180,7 +294,7 @@ class BotAdapter:
             _button_message=button_message,
         )
 
-    async def query(self, text: str) -> BotResult:
+    async def search(self, text: str) -> BotResult:
         """Send a search query to the bot and collect its response burst."""
         entity = await self._get_entity()
         await self._client.send_message(entity, text)
@@ -192,23 +306,187 @@ class BotAdapter:
             )
         return self._build_result(messages)
 
-    async def select(self, result: BotResult, button: BotButton) -> BotResult:
-        """Click an inline keyboard button and collect the follow-up burst."""
-        if button.is_url:
-            raise BotError("Cannot select a URL button; it is not a callback action.")
-        if result._button_message is None:
-            raise BotError("This result has no clickable buttons.")
+    # Backwards-compatible alias (previous public API name).
+    async def query(self, text: str) -> BotResult:
+        return await self.search(text)
 
-        await result._button_message.click(button.row, button.col)
+    async def click(self, message: Message, button: BotButton) -> BotResult:
+        """Click a specific button on a specific message and collect the
+        follow-up burst. This is the low-level primitive both normal
+        result-selection and LOAD_MORE pagination are built on."""
+        if button.is_url:
+            raise BotError("Cannot click a URL button; it is not a callback action.")
+
+        await message.click(button.row, button.col)
         messages = await self._collect_burst()
         if not messages:
             # Some bots edit the existing message in place instead of
-            # sending a new one (e.g. replacing the results list with the
-            # video). Re-fetch the button message to pick up edits.
-            refreshed = await self._client.get_messages(
-                result._button_message.chat_id, ids=result._button_message.id
-            )
+            # sending a new one (e.g. appending more results, or replacing
+            # the results list with the video). Re-fetch to pick up edits.
+            refreshed = await self._client.get_messages(message.chat_id, ids=message.id)
             messages = [refreshed] if refreshed else []
         if not messages:
             raise BotError("No response after selecting that option.")
         return self._build_result(messages)
+
+    async def select(self, result: BotResult, button: BotButton) -> BotResult:
+        """Click an inline keyboard button on `result`'s owning message.
+
+        Kept for backwards compatibility; prefer `select_result` /
+        `load_more` with a `ResultOption` where possible, since they carry
+        an explicit source message (correct even if a result spans
+        multiple messages).
+        """
+        if result._button_message is None:
+            raise BotError("This result has no clickable buttons.")
+        return await self.click(result._button_message, button)
+
+    async def select_result(self, option: ResultOption) -> BotResult:
+        """Select a normal (non-LOAD_MORE) result option."""
+        return await self.click(option.source_message, option.button)
+
+    async def load_more(self, option: ResultOption) -> BotResult:
+        """Click the LOAD_MORE option to fetch the next page of results."""
+        return await self.click(option.source_message, option.button)
+
+    # ----------------------------------------------------------------
+    # Generic button classification
+    # ----------------------------------------------------------------
+
+    def is_load_more_button(self, button: BotButton, message_text: str) -> bool:
+        """Decide whether `button` represents the semantic LOAD_MORE
+        action, using text patterns, callback data, and result-count
+        context -- never text matching alone as the only mechanism.
+
+        Conservative by design: ambiguous single-word buttons ("More")
+        only count as LOAD_MORE when corroborated by a progress indicator
+        in the message text or a pagination-flavored callback payload.
+        """
+        if _RANGE_BUTTON_RE.match(button.text or ""):
+            return True
+
+        normalized = _normalize_button_text(button.text)
+
+        for pattern in self.STRONG_LOAD_MORE_PATTERNS:
+            if pattern.search(normalized):
+                return True
+
+        is_weak_match = any(p.search(normalized) for p in self.WEAK_LOAD_MORE_PATTERNS)
+
+        callback_hint = False
+        if button.data:
+            try:
+                decoded = button.data.decode("utf-8", errors="ignore")
+            except Exception:
+                decoded = ""
+            callback_hint = bool(_CALLBACK_HINT_RE.search(decoded))
+
+        if is_weak_match:
+            if parse_progress(message_text) is not None:
+                return True
+            if callback_hint:
+                return True
+            return False
+
+        # No text match at all, but a strong callback-data hint plus a
+        # visible progress indicator is still a reasonably safe signal
+        # (some bots use empty/emoji-only labels).
+        if callback_hint and parse_progress(message_text) is not None:
+            return True
+
+        return False
+
+    def classify_buttons(
+        self, result: BotResult
+    ) -> tuple[list[ResultOption], Optional[ResultOption]]:
+        """Split a result's buttons into normal selectable options and, at
+        most, one LOAD_MORE option. URL buttons are ignored entirely (they
+        are not clickable bot actions).
+        """
+        if not result.has_buttons or result._button_message is None:
+            return [], None
+
+        message = result._button_message
+        message_text = result.text
+
+        selectable: list[ResultOption] = []
+        load_more: Optional[ResultOption] = None
+
+        for button in result.buttons:
+            if not button.selectable:
+                continue
+            option = ResultOption(
+                identity=(message.chat_id, message.id, button.row, button.col),
+                button=button,
+                source_message=message,
+            )
+            if load_more is None and self.is_load_more_button(button, message_text):
+                load_more = option
+                continue
+            selectable.append(option)
+
+        return selectable, load_more
+
+
+# `GenericBotAdapter` is the explicit, spec-facing name for the fallback
+# adapter used for any bot without a dedicated subclass. It is identical to
+# the base `BotAdapter` -- all of its logic is already bot-agnostic.
+GenericBotAdapter = BotAdapter
+
+
+class WeeCeeBotAdapter(BotAdapter):
+    """Adapter for @weeceebot.
+
+    Observed workflow:
+
+        search query
+            -> first batch of results (as inline buttons)
+            -> "عرض 10 من 46 نتيجة" (progress text)
+            -> "⬇️ تحميل المزيد" (LOAD_MORE button)
+            -> more results appended
+
+    The exact button string is recognized here as one bot-specific rule,
+    layered on top of (not a replacement for) the generic detection in the
+    base class -- so this adapter keeps working even if @weeceebot tweaks
+    punctuation/emoji, and the same generic detection logic benefits any
+    other bot that happens to use similar phrasing.
+    """
+
+    KNOWN_LOAD_MORE_TEXTS = {
+        "⬇️ تحميل المزيد",
+        "تحميل المزيد",
+    }
+
+    def is_load_more_button(self, button: BotButton, message_text: str) -> bool:
+        if (button.text or "").strip() in self.KNOWN_LOAD_MORE_TEXTS:
+            return True
+        return super().is_load_more_button(button, message_text)
+
+
+# --------------------------------------------------------------------------
+# Bot registry / factory
+# --------------------------------------------------------------------------
+
+BOT_ADAPTER_REGISTRY: dict[str, type[BotAdapter]] = {
+    "@weeceebot": WeeCeeBotAdapter,
+}
+
+
+def _normalize_bot_username(name: str) -> str:
+    name = (name or "").strip()
+    if not name.startswith("@"):
+        name = "@" + name
+    return name.lower()
+
+
+def get_bot_adapter(client: TelegramClient, bot_username: str) -> BotAdapter:
+    """Look up (or fall back to the generic) adapter for `bot_username`.
+
+    Adding support for a new bot later only requires adding one entry to
+    `BOT_ADAPTER_REGISTRY` (and, if it needs special-cased rules, a small
+    `BotAdapter` subclass) -- nothing else in the application needs to
+    change.
+    """
+    key = _normalize_bot_username(bot_username)
+    adapter_cls = BOT_ADAPTER_REGISTRY.get(key, GenericBotAdapter)
+    return adapter_cls(client, bot_username)

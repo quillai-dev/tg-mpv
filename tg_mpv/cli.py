@@ -17,7 +17,7 @@ import sys
 from typing import Optional, Sequence
 
 from . import __version__
-from .bot import BotAdapter, BotButton, BotError, BotResult
+from .bot import BotAdapter, BotError, BotResult, ResultOption, get_bot_adapter
 from .config import Config, ConfigError, load_config
 from .media import MediaInfo
 from .player import MpvError, MpvNotFoundError, MpvPlayer
@@ -28,6 +28,10 @@ from .telegram import TelegramAuthError, connected_client, interactive_login, lo
 logger = logging.getLogger("tg_mpv")
 
 
+class UserQuit(Exception):
+    """Raised when the user explicitly chooses to quit a selection menu."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tg-mpv",
@@ -35,6 +39,12 @@ def build_parser() -> argparse.ArgumentParser:
         "without downloading the whole file first.",
     )
     parser.add_argument("query", nargs="*", help="Search query to send to the bot")
+    parser.add_argument(
+        "--bot",
+        default=None,
+        metavar="@botusername",
+        help="Telegram bot to query (default: @weeceebot, or TG_MPV_BOT)",
+    )
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     parser.add_argument("--login", action="store_true", help="Interactively log in to Telegram")
     parser.add_argument("--logout", action="store_true", help="Log out and remove the local session")
@@ -121,15 +131,40 @@ async def _prompt_index(prompt: str, count: int) -> int:
         print(f"Please enter a number between 1 and {count}.")
 
 
-async def _select_button(buttons: Sequence[BotButton]) -> BotButton:
-    selectable = [b for b in buttons if b.selectable]
-    if not selectable:
-        raise BotError("The bot only offered link buttons, no selectable options.")
-    print("\nOptions:")
-    for i, b in enumerate(selectable, start=1):
-        print(f"  [{i}] {b.text}")
-    idx = await _prompt_index("Select: ", len(selectable))
-    return selectable[idx]
+async def _prompt_pagination_choice(
+    options: Sequence[ResultOption], has_more: bool
+) -> tuple[str, Optional[int]]:
+    """Show accumulated result options plus [n] Load more / [q] Quit.
+
+    Returns ("select", index), ("load_more", None), or ("quit", None).
+    """
+    loop = asyncio.get_event_loop()
+    print("\nResults:")
+    for i, opt in enumerate(options, start=1):
+        print(f"  [{i}] {opt.button.text}")
+    if has_more:
+        print("  [n] Load more")
+    print("  [q] Quit")
+
+    while True:
+        raw = await loop.run_in_executor(None, input, "Select: ")
+        raw = raw.strip()
+        if not raw:
+            continue
+        lowered = raw.lower()
+        if lowered == "q":
+            return ("quit", None)
+        if has_more and lowered == "n":
+            return ("load_more", None)
+        try:
+            choice = int(raw)
+        except ValueError:
+            print("Please enter a number, 'n' to load more, or 'q' to quit."
+                  if has_more else "Please enter a number or 'q' to quit.")
+            continue
+        if 1 <= choice <= len(options):
+            return ("select", choice - 1)
+        print(f"Please enter a number between 1 and {len(options)}.")
 
 
 async def _select_media(media_list: Sequence[MediaInfo]) -> MediaInfo:
@@ -150,24 +185,66 @@ async def _select_media(media_list: Sequence[MediaInfo]) -> MediaInfo:
 
 
 async def _resolve_media(adapter: BotAdapter, result: BotResult, debug: bool) -> MediaInfo:
-    """Drive the query -> buttons -> ... -> media workflow to completion."""
+    """Drive the search -> [paginate] -> select -> ... -> media workflow to
+    completion.
+
+    Each "stage" (e.g. the movie list, then a quality-selection menu)
+    accumulates its own selectable options across any number of LOAD_MORE
+    clicks, de-duplicated by stable Telegram identity, before the user
+    picks one and the loop moves on to the next stage.
+    """
+    accumulated: list[ResultOption] = []
+    seen_ids: set[tuple] = set()
+
     while True:
         if debug:
             _print_debug_result(result)
 
+        # A response carrying playable media directly (no further button
+        # navigation needed) ends the workflow immediately, regardless of
+        # what stage of pagination we were in.
         if result.has_media:
             if len(result.media) == 1:
                 return result.media[0]
             return await _select_media(result.media)
 
-        if not result.has_buttons:
+        if not result.has_buttons and not accumulated:
             raise BotError(
                 "No playable video was found in the bot response.\n"
                 'Try:\n    tg-mpv --debug "query"'
             )
 
-        button = await _select_button(result.buttons)
-        result = await adapter.select(result, button)
+        if result.has_buttons:
+            selectable, load_more = adapter.classify_buttons(result)
+        else:
+            selectable, load_more = [], None
+
+        for option in selectable:
+            if option.identity not in seen_ids:
+                seen_ids.add(option.identity)
+                accumulated.append(option)
+
+        if not accumulated:
+            raise BotError(
+                "No playable video was found in the bot response.\n"
+                'Try:\n    tg-mpv --debug "query"'
+            )
+
+        action, index = await _prompt_pagination_choice(accumulated, has_more=load_more is not None)
+
+        if action == "quit":
+            raise UserQuit()
+
+        if action == "load_more":
+            result = await adapter.load_more(load_more)
+            continue
+
+        # action == "select": move to the next stage, resetting
+        # accumulation for the fresh menu the bot is about to show us.
+        chosen = accumulated[index]
+        result = await adapter.select_result(chosen)
+        accumulated = []
+        seen_ids = set()
 
 
 # --------------------------------------------------------------------------
@@ -175,12 +252,12 @@ async def _resolve_media(adapter: BotAdapter, result: BotResult, debug: bool) ->
 # --------------------------------------------------------------------------
 
 
-async def _run_playback(config: Config, query: str, debug: bool) -> int:
+async def _run_playback(config: Config, query: str, debug: bool, bot_name: str) -> int:
     async with connected_client(config) as client:
-        adapter = BotAdapter(client, config.bot)
+        adapter = get_bot_adapter(client, bot_name)
 
-        print(f"Searching {config.bot} for: {query}")
-        result = await adapter.query(query)
+        print(f"Searching {bot_name} for: {query}")
+        result = await adapter.search(query)
         media = await _resolve_media(adapter, result, debug)
 
         print(f"\nSelected: {media.name} ({media.size_human})")
@@ -221,7 +298,8 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 2
 
     config = load_config(require_credentials=True)
-    return await _run_playback(config, query, args.debug)
+    bot_name = args.bot or config.bot
+    return await _run_playback(config, query, args.debug, bot_name)
 
 
 def _install_signal_handlers(loop: asyncio.AbstractEventLoop, task: "asyncio.Task") -> None:
@@ -265,6 +343,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except TelegramAuthError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3
+    except UserQuit:
+        print("Cancelled.", file=sys.stderr)
+        return 0
     except BotError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 4
