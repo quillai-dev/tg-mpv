@@ -39,7 +39,9 @@ class MpvPlayer:
         self._cache_secs = cache_secs
         self._process: Optional[asyncio.subprocess.Process] = None
 
-    async def play(self, url: str, title: Optional[str] = None) -> int:
+    async def play(
+        self, url: str, title: Optional[str] = None, start: Optional[str] = None
+    ) -> int:
         """Launch mpv against `url` and wait for it to exit.
 
         Returns the process exit code. Raises MpvNotFoundError if the mpv
@@ -57,6 +59,8 @@ class MpvPlayer:
         ]
         if title:
             args.append(f"--force-media-title={title}")
+        if start:
+            args.append(f"--start={start}")
         args.append(url)
 
         self._process = await asyncio.create_subprocess_exec(*args)
