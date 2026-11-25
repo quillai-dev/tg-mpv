@@ -35,7 +35,9 @@ worked.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -44,11 +46,17 @@ from telethon.tl.types import Message, KeyboardButtonCallback, KeyboardButtonUrl
 
 from .media import MediaInfo, extract_media_info
 
+logger = logging.getLogger("tg_mpv.bot")
+
 # How long to wait, after the most recent message from the bot, before we
 # consider its "burst" of responses finished.
-QUIET_PERIOD_SECS = 1.5
+QUIET_PERIOD_SECS = 2.5
+# Longer quiet period used while we have NOT yet seen anything useful (a
+# playable video or a clickable button). Many bots first send an ad/notice
+# message, think for a few seconds, and only then send the real results.
+PATIENT_QUIET_PERIOD_SECS = 8.0
 # Hard ceiling so we never hang forever waiting on a bot that never replies.
-MAX_WAIT_SECS = 20.0
+MAX_WAIT_SECS = 40.0
 
 
 class BotError(Exception):
@@ -206,42 +214,75 @@ class BotAdapter:
             self._entity = await self._client.get_entity(self._bot_username)
         return self._entity
 
-    async def _collect_burst(self) -> list[Message]:
-        """Collect a debounced burst of messages from the bot.
-
-        Listens for NewMessage events from the bot entity until
-        QUIET_PERIOD_SECS pass without a new message, or MAX_WAIT_SECS
-        total elapses.
-        """
+    @asynccontextmanager
+    async def _listen(self):
+        """Register the message listeners BEFORE we send/click anything, so
+        a fast bot reply can never be missed. Yields a queue that receives
+        both new messages and in-place edits from the bot."""
         entity = await self._get_entity()
         queue: asyncio.Queue[Message] = asyncio.Queue()
 
-        @self._client.on(events.NewMessage(from_users=entity))
-        async def _handler(event: events.NewMessage.Event) -> None:
+        async def _handler(event) -> None:
             await queue.put(event.message)
 
+        new_ev = events.NewMessage(incoming=True, from_users=entity)
+        edit_ev = events.MessageEdited(incoming=True, from_users=entity)
+        self._client.add_event_handler(_handler, new_ev)
+        self._client.add_event_handler(_handler, edit_ev)
+        try:
+            yield queue
+        finally:
+            self._client.remove_event_handler(_handler, new_ev)
+            self._client.remove_event_handler(_handler, edit_ev)
+
+    @staticmethod
+    def _is_useful(messages: list[Message]) -> bool:
+        """True once the burst contains something we can act on: a
+        playable video, or at least one clickable (callback) button."""
+        for m in messages:
+            if extract_media_info(m) is not None:
+                return True
+            for row in (m.buttons or []):
+                for btn in row:
+                    if not isinstance(btn.button, KeyboardButtonUrl):
+                        return True
+        return False
+
+    async def _drain(self, queue: "asyncio.Queue[Message]") -> list[Message]:
+        """Collect a debounced burst of messages from `queue`.
+
+        Waits for the first message, then keeps collecting until a quiet
+        period passes with no new message. The quiet period is short once
+        we already have something useful, and much longer while we only
+        have ads/notices -- otherwise we would stop listening before the
+        bot sends the actual results. Edited messages replace the earlier
+        copy of the same message id.
+        """
         collected: list[Message] = []
         loop = asyncio.get_event_loop()
         deadline = loop.time() + MAX_WAIT_SECS
-        try:
-            try:
-                first = await asyncio.wait_for(queue.get(), timeout=MAX_WAIT_SECS)
-                collected.append(first)
-            except asyncio.TimeoutError:
-                return collected
 
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    break
-                timeout = min(QUIET_PERIOD_SECS, remaining)
-                try:
-                    msg = await asyncio.wait_for(queue.get(), timeout=timeout)
-                    collected.append(msg)
-                except asyncio.TimeoutError:
-                    break
-        finally:
-            self._client.remove_event_handler(_handler)
+        def _add(msg: Message) -> None:
+            for i, old in enumerate(collected):
+                if old.id == msg.id:
+                    collected[i] = msg
+                    return
+            collected.append(msg)
+
+        try:
+            _add(await asyncio.wait_for(queue.get(), timeout=MAX_WAIT_SECS))
+        except asyncio.TimeoutError:
+            return collected
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            quiet = QUIET_PERIOD_SECS if self._is_useful(collected) else PATIENT_QUIET_PERIOD_SECS
+            try:
+                _add(await asyncio.wait_for(queue.get(), timeout=min(quiet, remaining)))
+            except asyncio.TimeoutError:
+                break
 
         return collected
 
@@ -286,6 +327,27 @@ class BotAdapter:
                 buttons = btns
                 button_message = m
 
+        if logger.isEnabledFor(logging.DEBUG):
+            # Structural-only diagnostic dump of every message in the burst
+            # (media AND non-media), so it's possible to verify whether a
+            # pagination control such as "Load More" was actually received
+            # from Telegram even when it lives on a message with no media.
+            # Never logs session/auth data, callback_data bytes, or content
+            # beyond a short text preview.
+            for m in messages:
+                text_preview = (getattr(m, "message", "") or "").strip()
+                if len(text_preview) > 60:
+                    text_preview = text_preview[:57] + "..."
+                has_media = extract_media_info(m) is not None
+                has_markup = bool(getattr(m, "reply_markup", None))
+                btns = BotAdapter._extract_buttons(m)
+                logger.debug(
+                    "MESSAGE id=%s media=%s text=%r has_reply_markup=%s buttons=%d",
+                    m.id, has_media, text_preview, has_markup, len(btns),
+                )
+                for b in btns:
+                    logger.debug("  [%d,%d] %r", b.row, b.col, b.text)
+
         return BotResult(
             messages=messages,
             text="\n".join(text_parts),
@@ -297,8 +359,9 @@ class BotAdapter:
     async def search(self, text: str) -> BotResult:
         """Send a search query to the bot and collect its response burst."""
         entity = await self._get_entity()
-        await self._client.send_message(entity, text)
-        messages = await self._collect_burst()
+        async with self._listen() as queue:
+            await self._client.send_message(entity, text)
+            messages = await self._drain(queue)
         if not messages:
             raise BotError(
                 f"No response from {self._bot_username}. The bot may be offline "
@@ -317,8 +380,9 @@ class BotAdapter:
         if button.is_url:
             raise BotError("Cannot click a URL button; it is not a callback action.")
 
-        await message.click(button.row, button.col)
-        messages = await self._collect_burst()
+        async with self._listen() as queue:
+            await message.click(button.row, button.col)
+            messages = await self._drain(queue)
         if not messages:
             # Some bots edit the existing message in place instead of
             # sending a new one (e.g. appending more results, or replacing

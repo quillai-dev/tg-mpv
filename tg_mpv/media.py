@@ -37,6 +37,7 @@ class MediaInfo:
     duration: Optional[float] = None
     width: Optional[int] = None
     height: Optional[int] = None
+    caption: str = ""
 
     @property
     def label(self) -> str:
@@ -114,7 +115,9 @@ def extract_media_info(message: Message) -> Optional[MediaInfo]:
     if not is_video:
         return None
 
-    name = filename or f"video_{message.id}.mp4"
+    caption = (getattr(message, "message", "") or "").strip()
+    caption_name = caption.splitlines()[0].strip() if caption else ""
+    name = filename or caption_name or f"video_{message.id}.mp4"
     if not mime:
         mime = _guess_mime_from_name(name)
 
@@ -128,6 +131,7 @@ def extract_media_info(message: Message) -> Optional[MediaInfo]:
         duration=duration,
         width=width,
         height=height,
+        caption=caption,
     )
 
 
