@@ -11,18 +11,53 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import os
 import re
+import shutil
 import signal
+import sqlite3
 import sys
+import tempfile
+import time
+from dataclasses import dataclass
 from typing import Optional, Sequence
 
 from . import __version__
-from .bot import BotAdapter, BotError, BotResult, ResultOption, get_bot_adapter
-from .config import Config, ConfigError, load_config
-from .media import MediaInfo
+from .bot import BotAdapter, BotError, BotResult, NoResultsError, ResultOption, get_bot_adapter
+from .config import (
+    Config,
+    ConfigError,
+    load_config,
+    parse_quality,
+    parse_size,
+    write_config_template,
+)
+from .media import (
+    MediaInfo,
+    SubtitleInfo,
+    _format_duration,
+    episode_tag,
+    extract_media_info,
+    find_next_episode,
+    matches_filter,
+    media_episode,
+    resolution_bucket,
+    series_key_from_name,
+)
+from .doctor import run_doctor
 from .player import MpvError, MpvNotFoundError, MpvPlayer
 from .server import StreamServer
+from .state import (
+    Catalog,
+    HistoryEntry,
+    HistoryStore,
+    InstanceLock,
+    InstanceLockError,
+    PrefsStore,
+    format_hms,
+)
 from .stream import TelegramMediaStreamer
 from .telegram import TelegramAuthError, connected_client, interactive_login, logout, status
 
@@ -93,6 +128,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start position (e.g. 00:36:06), or 'begin' to start from the "
         "beginning. If omitted you will be asked after choosing a video.",
     )
+    parser.add_argument(
+        "--filter",
+        default=None,
+        metavar="TEXT",
+        help="Only list videos matching TEXT (e.g. 1080p, S04). Can be changed in the menu with 'f TEXT'.",
+    )
+    parser.add_argument(
+        "--sort", choices=["size", "none"], default="none", help="Sort the video list (default: as sent by the bot)"
+    )
+    parser.add_argument("--no-subs", action="store_true", help="Do not load subtitle files sent by the bot")
+    parser.add_argument(
+        "--quality", default=None, metavar="1080p",
+        help="Preferred resolution; the best match is highlighted (press Enter) in the list",
+    )
+    parser.add_argument(
+        "--max-size", default=None, metavar="2GB",
+        help="Prefer videos not bigger than this when choosing automatically",
+    )
+    parser.add_argument(
+        "--auto", action="store_true",
+        help="Pick automatically when the choice is unambiguous (same episode in several qualities)",
+    )
+    parser.add_argument(
+        "--continue", dest="cont", action="store_true",
+        help="Continue the last unfinished video, or play the next episode of the last finished one",
+    )
+    parser.add_argument("--config", action="store_true", help="Create/show config.toml and the effective settings")
+    parser.add_argument("--doctor", action="store_true", help="Check the setup and explain any problem")
+    parser.add_argument("--history", action="store_true", help="Show recently watched videos and replay one")
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     parser.add_argument("--login", action="store_true", help="Interactively log in to Telegram")
     parser.add_argument("--logout", action="store_true", help="Log out and remove the local session")
@@ -215,149 +279,328 @@ async def _prompt_pagination_choice(
         print(f"Please enter a number between 1 and {len(options)}.")
 
 
-async def _prompt_media_pagination_choice(
-    media_list: Sequence[MediaInfo], has_more: bool
-) -> tuple[str, Optional[int]]:
-    """Same contract as `_prompt_pagination_choice`, for the case where the
-    accumulated, selectable options are playable media entries (e.g.
-    @weeceebot's search-results page) rather than plain bot buttons.
+async def _prompt_start_time(
+    resume: Optional[HistoryEntry] = None, skip_intro_secs: Optional[int] = None
+) -> tuple[Optional[str], Optional[int]]:
+    """Ask where to start: resume point (if known), beginning, the remembered
+    intro-skip point (if any) or a specific time.
 
-    Returns ("select", index), ("load_more", None), or ("quit", None).
-    """
-    loop = asyncio.get_event_loop()
-    print("\nAvailable videos:")
-    width = max((len(m.name) for m in media_list), default=10)
-    for i, m in enumerate(media_list, start=1):
-        meta_bits = []
-        if m.width and m.height:
-            meta_bits.append(f"{m.width}x{m.height}")
-        if m.duration:
-            from .media import _format_duration
-
-            meta_bits.append(_format_duration(m.duration))
-        meta = f"  ({', '.join(meta_bits)})" if meta_bits else ""
-        print(f"  [{i}] {m.name:<{width}}  {m.size_human}{meta}")
-    if has_more:
-        print("  [n] Load more")
-    print("  [q] Quit")
-
-    while True:
-        raw = await loop.run_in_executor(None, input, "Select: ")
-        raw = raw.strip()
-        if not raw:
-            continue
-        lowered = raw.lower()
-        if lowered == "q":
-            return ("quit", None)
-        if has_more and lowered == "n":
-            return ("load_more", None)
-        try:
-            choice = int(raw)
-        except ValueError:
-            print("Please enter a number, 'n' to load more, or 'q' to quit."
-                  if has_more else "Please enter a number or 'q' to quit.")
-            continue
-        if 1 <= choice <= len(media_list):
-            return ("select", choice - 1)
-        print(f"Please enter a number between 1 and {len(media_list)}.")
-
-
-async def _prompt_start_time() -> Optional[str]:
-    """Ask whether to play from the beginning or from a given position."""
+    Returns (start position or None, seconds typed by the user or None). The
+    second value is set only when the user typed a custom time -- it is what
+    the caller may remember as the series' intro offset."""
     loop = asyncio.get_event_loop()
     print("\nStart playback:")
-    print("  [1] From the beginning")
-    print("  [2] From a specific time")
-    choice = await _prompt_index("Select: ", 2)
-    if choice == 0:
-        return None
+    options: list[str] = []
+    resumable = resume is not None and resume.resumable
+    if resumable:
+        options.append("resume")
+        print(f"  [{len(options)}] Resume from {format_hms(resume.position)}")
+    options.append("begin")
+    print(f"  [{len(options)}] From the beginning")
+    if skip_intro_secs and not resumable:
+        options.append("skip")
+        print(f"  [{len(options)}] Skip intro (start at {format_hms(skip_intro_secs)}, like last time)")
+    options.append("time")
+    print(f"  [{len(options)}] From a specific time")
+    choice = options[await _prompt_index("Select: ", len(options))]
+    if choice == "resume" and resume is not None:
+        return format_hms(resume.position), None
+    if choice == "begin":
+        return None, None
+    if choice == "skip" and skip_intro_secs:
+        return format_hms(skip_intro_secs), None
     while True:
         raw = await loop.run_in_executor(None, input, "Start time (HH:MM:SS): ")
         try:
-            return parse_start_time(raw)
+            value = parse_start_time(raw)
         except ValueError as exc:
             print(exc)
+            continue
+        return value, (int(_start_seconds(value)) if value else None)
 
 
-async def _select_media(media_list: Sequence[MediaInfo]) -> MediaInfo:
-    print("\nAvailable videos:")
-    width = max((len(m.name) for m in media_list), default=10)
-    for i, m in enumerate(media_list, start=1):
-        meta_bits = []
-        if m.width and m.height:
-            meta_bits.append(f"{m.width}x{m.height}")
-        if m.duration:
-            from .media import _format_duration
-
-            meta_bits.append(_format_duration(m.duration))
-        meta = f"  ({', '.join(meta_bits)})" if meta_bits else ""
-        print(f"  [{i}] {m.name:<{width}}  {m.size_human}{meta}")
-    idx = await _prompt_index("Select: ", len(media_list))
-    return media_list[idx]
+async def _confirm(prompt: str, default: bool) -> bool:
+    loop = asyncio.get_event_loop()
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    raw = (await loop.run_in_executor(None, input, prompt + suffix)).strip().lower()
+    if not raw:
+        return default
+    return raw in ("y", "yes", "ي", "نعم")
 
 
-async def _resolve_media(adapter: BotAdapter, result: BotResult, debug: bool) -> MediaInfo:
+# --------------------------------------------------------------------------
+# Media pool: every video/subtitle seen so far, plus "load more" support
+# --------------------------------------------------------------------------
+
+MAX_AUTO_LOAD_PAGES = 5
+
+
+@dataclass
+class PlayOptions:
+    start: Optional[str] = None
+    filter_text: str = ""
+    sort_size: bool = False
+    no_subs: bool = False
+    target_key: Optional[str] = None  # auto-pick this document (from --history / --continue)
+    after_name: Optional[str] = None  # pick the episode that follows this one (--continue)
+    quality: Optional[int] = None  # preferred resolution (1080, 720, ...)
+    max_size: int = 0  # preferred maximum size in bytes (0 = none)
+    auto: bool = False  # auto-pick when the choice is unambiguous
+
+
+class MediaPool:
+    """Accumulates playable media (and subtitles) across LOAD_MORE pages."""
+
+    def __init__(self, adapter: BotAdapter, learn_load_more=None) -> None:
+        self.adapter = adapter
+        self.media: list[MediaInfo] = []
+        self.subtitles: list[SubtitleInfo] = []
+        self.load_more: Optional[ResultOption] = None
+        self._seen: set[int] = set()
+        self._seen_subs: set[int] = set()
+        # Optional callback(label) invoked when a button proved to be "load more".
+        self._learn_load_more = learn_load_more
+
+    def add_media(self, info: MediaInfo) -> None:
+        if info.message_id not in self._seen:
+            self._seen.add(info.message_id)
+            self.media.append(info)
+
+    def absorb(self, result: BotResult) -> int:
+        """Add the media/subtitles from `result`; return how many new videos."""
+        added = 0
+        for info in result.media:
+            if info.message_id not in self._seen:
+                self.add_media(info)
+                added += 1
+        for sub in result.subtitles:
+            if sub.message_id not in self._seen_subs:
+                self._seen_subs.add(sub.message_id)
+                self.subtitles.append(sub)
+        if result.has_buttons:
+            _, self.load_more = self.adapter.classify_buttons(result)
+        return added
+
+    async def load_next_page(self) -> int:
+        if self.load_more is None:
+            return 0
+        label = self.load_more.button.text
+        result = await self.adapter.load_more(self.load_more)
+        added = self.absorb(result)
+        if added and self._learn_load_more is not None:
+            self._learn_load_more(label)
+        if added == 0 or not result.has_buttons:
+            # Nothing new, or the bot sent no further button: the last page.
+            self.load_more = None
+        return added
+
+
+def media_key(media: MediaInfo) -> str:
+    return str(getattr(media.document, "id", None) or f"msg{media.message_id}")
+
+
+def _media_line(index: int, m: MediaInfo, width: int) -> str:
+    bits = []
+    res = resolution_bucket(m)
+    if res:
+        bits.append(f"{res}p")
+    elif m.width and m.height:
+        bits.append(f"{m.width}x{m.height}")
+    if m.duration:
+        bits.append(_format_duration(m.duration))
+    meta = f"  ({', '.join(bits)})" if bits else ""
+    return f"  [{index}] {m.name:<{width}}  {m.size_human}{meta}"
+
+
+def preference_key(m: MediaInfo, quality: Optional[int], max_size: int) -> tuple:
+    """Sort key where a LARGER tuple is a better match for the user's
+    preferences (size limit first, then resolution closest to `quality`)."""
+    res = resolution_bucket(m) or 0
+    fits = (not max_size) or m.size <= max_size
+    if quality:
+        within = 0 < res <= quality
+        return (fits, within, -abs(quality - res), -m.size)
+    return (fits, res, -m.size)
+
+
+def best_index(shown: Sequence[MediaInfo], opts: "PlayOptions") -> Optional[int]:
+    """Index (in `shown`) of the video that best matches the preferences, or
+    None when no preference is configured."""
+    if not shown or not (opts.quality or opts.max_size):
+        return None
+    return max(range(len(shown)), key=lambda i: preference_key(shown[i], opts.quality, opts.max_size))
+
+
+def _is_unambiguous(shown: Sequence[MediaInfo]) -> bool:
+    """True when every video is the same episode of the same series (just in
+    different qualities/versions), so choosing automatically is safe."""
+    keys = set()
+    for m in shown:
+        tag = media_episode(m)
+        if tag is None:
+            return False
+        keys.add((series_key_from_name(m.name), tag))
+    return len(keys) == 1
+
+
+def episode_matches_after(after_name: str, pool_media: Sequence[MediaInfo]) -> list[MediaInfo]:
+    """All videos that are the episode following `after_name` (same season
+    first, then the first episode of the next season)."""
+    tag = episode_tag(after_name)
+    if tag is None:
+        return []
+    key = series_key_from_name(after_name)
+    season, ep = tag
+    for wanted in ((season, ep + 1), (season + 1, 1)):
+        found = [m for m in pool_media if series_key_from_name(m.name) == key and media_episode(m) == wanted]
+        if found:
+            return found
+    return []
+
+
+async def _media_menu(pool: MediaPool, opts: PlayOptions) -> MediaInfo:
+    """Interactive list of videos with load-more, filter, sort and a
+    preference-based default."""
+    loop = asyncio.get_event_loop()
+    filter_text = opts.filter_text
+    sort_size = opts.sort_size
+
+    # Coming from --continue: pick the episode after the last finished one.
+    if opts.after_name:
+        for attempt in range(MAX_AUTO_LOAD_PAGES + 1):
+            found = episode_matches_after(opts.after_name, pool.media)
+            if found:
+                idx = best_index(found, opts)
+                return found[idx if idx is not None else 0]
+            if attempt == MAX_AUTO_LOAD_PAGES or pool.load_more is None:
+                break
+            await pool.load_next_page()
+        print("Could not find the next episode in the results; choose one below.")
+
+    # Coming from --history / --continue: pick the remembered video
+    # automatically, loading more pages if needed.
+    if opts.target_key:
+        for attempt in range(MAX_AUTO_LOAD_PAGES + 1):
+            for m in pool.media:
+                if media_key(m) == opts.target_key:
+                    return m
+            if attempt == MAX_AUTO_LOAD_PAGES or pool.load_more is None:
+                break
+            await pool.load_next_page()
+        print("Could not find that exact video again; choose one below.")
+
+    # A single video with nothing else to offer: no menu needed.
+    if len(pool.media) == 1 and pool.load_more is None and not filter_text:
+        return pool.media[0]
+
+    while True:
+        shown = [m for m in pool.media if matches_filter(m, filter_text)]
+        if sort_size:
+            shown.sort(key=lambda m: m.size, reverse=True)
+        default = best_index(shown, opts)
+
+        # --auto: same episode in several qualities -> take the best match.
+        if opts.auto and default is not None and _is_unambiguous(shown):
+            print(f"Auto-selected: {shown[default].name} ({shown[default].size_human})")
+            return shown[default]
+
+        print("\nAvailable videos" + (f" (filter: {filter_text})" if filter_text else "") + ":")
+        if not shown:
+            print("  (no videos match)")
+        width = max((len(m.name) for m in shown), default=10)
+        for i, m in enumerate(shown, start=1):
+            line = _media_line(i, m, width)
+            print(line + ("   <- best match" if default is not None and i - 1 == default else ""))
+        cmds = ["number = play"]
+        if default is not None:
+            cmds.append(f"Enter = {default + 1}")
+        if pool.load_more is not None:
+            cmds.append("n = load more")
+        cmds.append("f TEXT = filter (e.g. f 1080p, f S04)")
+        if filter_text:
+            cmds.append("f = clear filter")
+        cmds.append("s = sort by size " + ("off" if sort_size else "on"))
+        cmds.append("q = quit")
+        print("  " + " | ".join(cmds))
+
+        prompt = f"Select [{default + 1}]: " if default is not None else "Select: "
+        raw = (await loop.run_in_executor(None, input, prompt)).strip()
+        if not raw:
+            if default is not None:
+                return shown[default]
+            continue
+        lowered = raw.lower()
+        if lowered == "q":
+            raise UserQuit()
+        if lowered == "n":
+            if pool.load_more is None:
+                print("No more results.")
+            else:
+                added = await pool.load_next_page()
+                print(f"Loaded {added} more." if added else "No more results.")
+            continue
+        if lowered == "s":
+            sort_size = not sort_size
+            continue
+        if lowered == "f" or lowered.startswith("f "):
+            filter_text = raw[1:].strip()
+            continue
+        try:
+            choice = int(raw)
+        except ValueError:
+            print("Enter a number, 'n', 'f TEXT', 's' or 'q'.")
+            continue
+        if 1 <= choice <= len(shown):
+            return shown[choice - 1]
+        print(f"Please enter a number between 1 and {len(shown)}.")
+
+
+async def _resolve_media_with_pool(
+    adapter: BotAdapter,
+    result: BotResult,
+    debug: bool,
+    opts: Optional[PlayOptions] = None,
+    learn_load_more=None,
+) -> tuple[MediaInfo, MediaPool]:
     """Drive the search -> [paginate] -> select -> ... -> media workflow to
     completion.
 
     Each "stage" (e.g. the movie list, then a quality-selection menu)
     accumulates its own selectable options across any number of LOAD_MORE
     clicks, de-duplicated by stable Telegram identity, before the user
-    picks one and the loop moves on to the next stage.
+    picks one and the loop moves on to the next stage. Once the bot returns
+    playable videos, they go into a `MediaPool` (with their own load-more,
+    filter and sort handling).
     """
+    opts = opts or PlayOptions()
     accumulated: list[ResultOption] = []
     seen_ids: set[tuple] = set()
-    accumulated_media: list[MediaInfo] = []
-    seen_media_ids: set[tuple] = set()
+    stage = 0  # 0 = still looking at the first reply to the search
 
     while True:
+        # Only the very first reply may raise NoResultsError (which makes the
+        # caller try reworded queries); later failures would be confusing to retry.
+        fail = NoResultsError if stage == 0 else BotError
         if debug:
             _print_debug_result(result)
 
-        # Classify buttons FIRST, before deciding whether media alone ends
-        # the workflow. A burst can legitimately contain BOTH playable
-        # media AND a LOAD_MORE control on a separate, non-media message
-        # (this is exactly what @weeceebot's search-results page does: the
-        # video messages plus a trailing "عرض N من M نتيجة" / "تحميل
-        # المزيد" message). Checking result.has_media first -- as this
-        # function used to -- would return before classify_buttons() ever
-        # ran, silently dropping a real LOAD_MORE button the bot sent.
-        selectable, load_more = ([], None)
-        if result.has_buttons:
-            selectable, load_more = adapter.classify_buttons(result)
-
-        for m in result.media:
-            m_id = (m.chat_id, m.message_id)
-            if m_id not in seen_media_ids:
-                seen_media_ids.add(m_id)
-                accumulated_media.append(m)
-
-        if accumulated_media:
-            if load_more is None:
-                # No further pages available: safe to conclude now, same
-                # as the original single-stage behavior.
-                if len(accumulated_media) == 1:
-                    return accumulated_media[0]
-                return await _select_media(accumulated_media)
-
-            # Media AND a real LOAD_MORE control are both present: let the
-            # user pick a video now, or fetch the next page without
-            # losing what the bot already sent.
-            action, index = await _prompt_media_pagination_choice(
-                accumulated_media, has_more=True
-            )
-            if action == "quit":
-                raise UserQuit()
-            if action == "load_more":
-                result = await adapter.load_more(load_more)
-                continue
-            return accumulated_media[index]
+        # A response carrying playable media directly (no further button
+        # navigation needed) ends the button workflow.
+        if result.has_media:
+            pool = MediaPool(adapter, learn_load_more=learn_load_more)
+            pool.absorb(result)
+            return await _media_menu(pool, opts), pool
 
         if not result.has_buttons and not accumulated:
-            raise BotError(
+            raise fail(
                 "No playable video was found in the bot response.\n"
                 'Try:\n    tg-mpv --debug "query"'
             )
+
+        if result.has_buttons:
+            selectable, load_more = adapter.classify_buttons(result)
+        else:
+            selectable, load_more = [], None
 
         for option in selectable:
             if option.identity not in seen_ids:
@@ -365,7 +608,7 @@ async def _resolve_media(adapter: BotAdapter, result: BotResult, debug: bool) ->
                 accumulated.append(option)
 
         if not accumulated:
-            raise BotError(
+            raise fail(
                 "No playable video was found in the bot response.\n"
                 'Try:\n    tg-mpv --debug "query"'
             )
@@ -385,61 +628,442 @@ async def _resolve_media(adapter: BotAdapter, result: BotResult, debug: bool) ->
         result = await adapter.select_result(chosen)
         accumulated = []
         seen_ids = set()
+        stage += 1
+
+
+async def _resolve_media(
+    adapter: BotAdapter, result: BotResult, debug: bool, opts: Optional[PlayOptions] = None
+) -> MediaInfo:
+    media, _pool = await _resolve_media_with_pool(adapter, result, debug, opts)
+    return media
 
 
 # --------------------------------------------------------------------------
-# Main playback flow
+# Subtitles
+# --------------------------------------------------------------------------
+
+MAX_SUBTITLES = 3
+
+
+def pick_subtitles(media: MediaInfo, subs: Sequence[SubtitleInfo]) -> list[SubtitleInfo]:
+    """Choose the subtitle files that belong to `media`: same episode tag
+    when there is one, otherwise untagged subtitles."""
+    if not subs:
+        return []
+    tag = media_episode(media)
+    if tag is not None:
+        matching = [s for s in subs if episode_tag(s.name) == tag]
+        if matching:
+            return matching[:MAX_SUBTITLES]
+        return [s for s in subs if episode_tag(s.name) is None][:MAX_SUBTITLES]
+    return list(subs)[:MAX_SUBTITLES]
+
+
+async def _download_subtitles(
+    client, media: MediaInfo, pool: MediaPool, tmpdir: str
+) -> list[str]:
+    paths: list[str] = []
+    for sub in pick_subtitles(media, pool.subtitles):
+        target = os.path.join(tmpdir, os.path.basename(sub.name) or f"sub{sub.message_id}.srt")
+        try:
+            got = await client.download_media(sub.document, file=target)
+        except Exception as exc:  # subtitles are optional; never block playback
+            logger.warning("Could not download subtitle %s: %s", sub.name, exc)
+            continue
+        if got:
+            paths.append(str(got))
+    if paths:
+        print(f"Subtitles: {', '.join(os.path.basename(p) for p in paths)}")
+    return paths
+
+
+# --------------------------------------------------------------------------
+# Playback
 # --------------------------------------------------------------------------
 
 
-async def _run_playback(
-    config: Config, query: str, debug: bool, bot_name: str, start: Optional[str] = None
-) -> int:
-    async with connected_client(config) as client:
-        adapter = get_bot_adapter(client, bot_name)
+def query_variants(query: str) -> list[str]:
+    """Reworded versions of `query` worth trying when nothing is found
+    (never includes the original): without a year, without punctuation,
+    without a leading article, without an episode tag."""
+    q = re.sub(r"\s+", " ", query).strip()
+    out: list[str] = []
 
-        print(f"Searching {bot_name} for: {query}")
-        result = await adapter.search(query)
-        media = await _resolve_media(adapter, result, debug)
+    def add(value: str) -> None:
+        value = re.sub(r"\s+", " ", value).strip()
+        if value and value.lower() != q.lower() and value.lower() not in (o.lower() for o in out):
+            out.append(value)
 
-        print(f"\nSelected: {media.name} ({media.size_human})")
+    no_year = re.sub(r"[(\[]?\b(?:19|20)\d{2}\b[)\]]?", " ", q)
+    add(no_year)
+    no_punct = re.sub(r"[^\w\s]", " ", no_year)
+    add(no_punct)
+    add(re.sub(r"^(?:the|a|an)\s+", "", no_punct.strip(), flags=re.IGNORECASE))
+    add(re.sub(r"\bs\d{1,2}\s*e\d{1,3}\b.*$", "", no_punct, flags=re.IGNORECASE))
+    return out[:3]
 
-        if start is None:
-            start_pos = await _prompt_start_time()
-        else:
-            start_pos = parse_start_time(start)
-        if start_pos:
-            print(f"Starting at {start_pos}")
 
-        streamer = TelegramMediaStreamer(client, media, config.chunk_size)
-        server = StreamServer(config.host, config.port, streamer)
-        player = MpvPlayer(config.mpv_bin, config.cache_secs)
+def _learn(prefs: PrefsStore, adapter: BotAdapter, bot_name: str, **fields) -> None:
+    prefs.update_bot_profile(bot_name, **fields)
+    adapter.profile = prefs.bot_profile(bot_name)
+
+
+async def _search_and_resolve(
+    adapter: BotAdapter,
+    query: str,
+    bot_name: str,
+    debug: bool,
+    opts: PlayOptions,
+    prefs: PrefsStore,
+) -> tuple[MediaInfo, MediaPool]:
+    """Search the bot; when nothing is found retry with reworded queries
+    (and remember which rewording worked, for next time)."""
+    candidates: list[str] = []
+    for q in [prefs.alias(query), query, *query_variants(query)]:
+        if q and q.lower() not in (c.lower() for c in candidates):
+            candidates.append(q)
+    candidates = candidates[:5]
+
+    def learn_load_more(label: str) -> None:
+        prefs.add_load_more_text(bot_name, label)
+        adapter.profile = prefs.bot_profile(bot_name)
+
+    last_error: Optional[Exception] = None
+    for i, q in enumerate(candidates):
+        if i:
+            print(f"No results; trying: {q}")
+        print(f"Searching {bot_name} for: {q}")
+        try:
+            result = await adapter.search(q)
+            delay = getattr(adapter, "last_first_useful_delay", None)
+            if delay:
+                old = prefs.bot_profile(bot_name).get("first_useful_delay")
+                new = round(delay if not old else 0.5 * old + 0.5 * delay, 2)
+                _learn(prefs, adapter, bot_name, first_useful_delay=new)
+            _learn(prefs, adapter, bot_name, shape="videos" if result.has_media else "buttons")
+            media, pool = await _resolve_media_with_pool(
+                adapter, result, debug, opts, learn_load_more=learn_load_more
+            )
+        except NoResultsError as exc:
+            last_error = exc
+            continue
+        if q.lower() != query.lower():
+            prefs.set_alias(query, q)
+        return media, pool
+    assert last_error is not None
+    raise last_error
+
+
+async def _fetch_catalog_media(client, entry: Optional[dict]) -> Optional[MediaInfo]:
+    """Re-fetch a previously seen video straight from the bot chat (no
+    search). Returns None if the message is gone or unreachable."""
+    if not entry:
+        return None
+    try:
+        msg = await client.get_messages(entry["chat_id"], ids=entry["message_id"])
+    except Exception as exc:  # noqa: BLE001 - any failure just means "fall back to search"
+        logger.debug("catalog fetch failed: %s", exc)
+        return None
+    if isinstance(msg, list):
+        msg = msg[0] if msg else None
+    if msg is None:
+        return None
+    return extract_media_info(msg)
+
+
+async def _find_next(
+    pool: MediaPool,
+    media: MediaInfo,
+    client=None,
+    catalog: Optional[Catalog] = None,
+    opts: Optional[PlayOptions] = None,
+) -> Optional[MediaInfo]:
+    """Find the next episode: first in what we already have, then in the
+    catalog of previously seen videos (no search), then by loading more pages."""
+    if media_episode(media) is None:
+        return None
+    nxt = find_next_episode(media, pool.media)
+    if nxt is not None:
+        return nxt
+
+    if catalog is not None and client is not None:
+        fetched = await _fetch_catalog_media(client, catalog.find_next(media.name))
+        if fetched is not None:
+            pool.add_media(fetched)
+            return fetched
+
+    pages = 0
+    while nxt is None and pool.load_more is not None and pages < MAX_AUTO_LOAD_PAGES:
+        if pages == 0:
+            print("Looking for the next episode...")
+        pages += 1
+        await pool.load_next_page()
+        nxt = find_next_episode(media, pool.media)
+    return nxt
+
+
+async def _play_one(
+    config: Config,
+    client,
+    media: MediaInfo,
+    pool: MediaPool,
+    query: str,
+    bot_name: str,
+    history: HistoryStore,
+    start: Optional[str],
+    opts: PlayOptions,
+    prefs: Optional[PrefsStore] = None,
+) -> tuple[int, bool]:
+    """Play a single video. Returns (mpv exit code, finished-to-the-end)."""
+    print(f"\nSelected: {media.name} ({media.size_human})")
+
+    key = media_key(media)
+    series = series_key_from_name(media.name) if media_episode(media) else ""
+    if start is not None:
+        start_pos = parse_start_time(start)
+    else:
+        saved = history.get(key)
+        skip = prefs.series_start(series) if (prefs is not None and series) else None
+        start_pos, custom = await _prompt_start_time(saved, skip)
+        # A time typed for a fresh episode of a series is most likely "where
+        # the intro ends": remember it for the next episodes.
+        if custom and series and prefs is not None and 0 < custom <= 600 and not (saved and saved.resumable):
+            prefs.set_series_start(series, custom)
+    if start_pos:
+        print(f"Starting at {start_pos}")
+
+    streamer = TelegramMediaStreamer(client, media, config.chunk_size)
+    server = StreamServer(config.host, config.port, streamer)
+    player = MpvPlayer(config.mpv_bin, config.cache_secs)
+
+    tmpdir = tempfile.mkdtemp(prefix="tg-mpv-subs-")
+    try:
+        sub_files: list[str] = []
+        if not opts.no_subs:
+            sub_files = await _download_subtitles(client, media, pool, tmpdir)
 
         url = await server.start()
         print(f"Streaming endpoint: {url} (localhost only)")
         try:
             print("Launching mpv...")
-            exit_code = await player.play(url, title=media.name, start=start_pos)
-            return 0 if exit_code == 0 else exit_code
+            exit_code = await player.play(
+                url, title=media.name, start=start_pos, sub_files=sub_files
+            )
         finally:
             await server.stop()
+            # Save where we stopped (even when interrupted).
+            begin = _start_seconds(start_pos)
+            position = max(player.position, 0.0) or begin
+            if player.position > 0 or player.finished:
+                history.record(
+                    key,
+                    media.name,
+                    query,
+                    bot_name,
+                    position=position,
+                    duration=player.duration or (media.duration or 0.0),
+                    finished=player.finished,
+                )
+        return exit_code, player.finished
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _start_seconds(start_pos: Optional[str]) -> float:
+    if not start_pos:
+        return 0.0
+    h, m, sec = (int(p) for p in start_pos.split(":"))
+    return float(h * 3600 + m * 60 + sec)
+
+
+async def _run_playback(
+    config: Config,
+    query: str,
+    debug: bool,
+    bot_name: str,
+    start: Optional[str] = None,
+    opts: Optional[PlayOptions] = None,
+) -> int:
+    opts = opts or PlayOptions(start=start)
+    history = HistoryStore(config.config_dir / "history.json")
+    prefs = PrefsStore(config.config_dir / "prefs.json")
+    catalog = Catalog(config.config_dir / "catalog.json")
+    async with connected_client(config) as client:
+        adapter = get_bot_adapter(client, bot_name)
+        adapter.profile = prefs.bot_profile(bot_name)
+
+        # Reopen a known video straight from the chat -- no search needed.
+        media: Optional[MediaInfo] = None
+        pool: Optional[MediaPool] = None
+        entry = None
+        if opts.target_key:
+            entry = catalog.get(opts.target_key)
+        elif opts.after_name:
+            entry = catalog.find_next(opts.after_name)
+        if entry is not None:
+            media = await _fetch_catalog_media(client, entry)
+            if media is not None:
+                print(f"Opening from your catalog: {media.name}")
+                pool = MediaPool(adapter)
+                pool.add_media(media)
+            else:
+                print("That video is no longer available in the chat; searching instead.")
+
+        if media is None or pool is None:
+            media, pool = await _search_and_resolve(adapter, query, bot_name, debug, opts, prefs)
+        catalog.add_many(pool.media)
+
+        start_arg = start
+        while True:
+            exit_code, finished = await _play_one(
+                config, client, media, pool, query, bot_name, history, start_arg, opts, prefs
+            )
+            start_arg = None  # an explicit --start only applies to the first video
+            if exit_code != 0 and not finished:
+                return exit_code
+
+            nxt = await _find_next(pool, media, client, catalog, opts)
+            catalog.add_many(pool.media)
+            if nxt is None:
+                return 0
+            if not await _confirm(f"\nPlay next episode: {nxt.name}?", default=finished):
+                return 0
+            media = nxt
+
+
+def _time_ago(ts: float) -> str:
+    delta = max(0, int(time.time() - ts))
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+async def _pick_from_history(config: Config) -> Optional[HistoryEntry]:
+    history = HistoryStore(config.config_dir / "history.json")
+    entries = history.recent(20)
+    if not entries:
+        print("No watch history yet.")
+        return None
+    print("\nRecently watched:")
+    for i, e in enumerate(entries, start=1):
+        if e.finished:
+            state = "finished"
+        elif e.position:
+            state = f"at {format_hms(e.position)}"
+        else:
+            state = "not started"
+        print(f"  [{i}] {e.name}  ({state}, {_time_ago(e.updated)})  <- {e.query!r}")
+    print("  [q] Quit")
+    loop = asyncio.get_event_loop()
+    while True:
+        raw = (await loop.run_in_executor(None, input, "Select: ")).strip().lower()
+        if raw == "q":
+            return None
+        try:
+            choice = int(raw)
+        except ValueError:
+            continue
+        if 1 <= choice <= len(entries):
+            return entries[choice - 1]
+
+
+def build_play_options(args: argparse.Namespace, config: Config) -> PlayOptions:
+    """Merge config-file preferences with command-line flags (flags win)."""
+    return PlayOptions(
+        start=args.start,
+        filter_text=args.filter or "",
+        sort_size=(args.sort == "size"),
+        no_subs=bool(args.no_subs or config.no_subs),
+        quality=parse_quality(args.quality) if args.quality else config.quality,
+        max_size=parse_size(args.max_size) if args.max_size else config.max_size,
+        auto=bool(args.auto or config.auto),
+    )
+
+
+def _show_config(config: Config) -> None:
+    path = write_config_template()
+    print(f"Config file: {path}")
+    print("Effective settings:")
+    print(f"  bot       = {config.bot}")
+    print(f"  mpv       = {config.mpv_bin}")
+    print(f"  quality   = {config.quality or '(none)'}")
+    print(f"  max_size  = {format_size(config.max_size) if config.max_size else '(none)'}")
+    print(f"  auto      = {config.auto}")
+    print(f"  no_subs   = {config.no_subs}")
+    print("Edit the file above to change them (command-line flags override it).")
+
+
+def format_size(num_bytes: int) -> str:
+    return f"{num_bytes / 1024**3:.1f} GB" if num_bytes >= 1024**3 else f"{num_bytes / 1024**2:.0f} MB"
 
 
 async def _async_main(args: argparse.Namespace) -> int:
     if args.login:
         config = load_config(require_credentials=True)
-        await interactive_login(config)
+        with _instance_lock(config):
+            await interactive_login(config)
         return 0
 
     if args.logout:
         config = load_config(require_credentials=False)
-        await logout(config)
+        with _instance_lock(config):
+            await logout(config)
         return 0
 
     if args.status:
         config = load_config(require_credentials=False)
-        ok = await status(config)
+        with _instance_lock(config):
+            ok = await status(config)
         return 0 if ok else 1
+
+    if args.config:
+        _show_config(load_config(require_credentials=False))
+        return 0
+
+    if args.doctor:
+        config = load_config(require_credentials=False)
+        return await run_doctor(config, args.bot or config.bot)
+
+    if args.cont:
+        config = load_config(require_credentials=True)
+        history = HistoryStore(config.config_dir / "history.json")
+        recent = history.recent(1)
+        if not recent:
+            print("Nothing to continue yet: watch something first.")
+            return 0
+        entry = recent[0]
+        opts = build_play_options(args, config)
+        if entry.resumable:
+            print(f"Continuing: {entry.name} from {format_hms(entry.position)}")
+            opts.target_key = entry.key
+            opts.start = args.start or format_hms(entry.position)
+        elif entry.finished and episode_tag(entry.name) is not None:
+            print(f"Last watched: {entry.name} (finished). Looking for the next episode...")
+            opts.after_name = entry.name
+        elif entry.finished:
+            print(f"Last watched: {entry.name} (finished, not an episode). Use --history to pick something.")
+            return 0
+        else:
+            opts.target_key = entry.key
+        with _instance_lock(config):
+            return await _run_playback(
+                config, entry.query, args.debug, args.bot or entry.bot, opts.start, opts
+            )
+
+    if args.history:
+        config = load_config(require_credentials=False)
+        entry = await _pick_from_history(config)
+        if entry is None:
+            return 0
+        config = load_config(require_credentials=True)
+        opts = build_play_options(args, config)
+        opts.target_key = entry.key
+        with _instance_lock(config):
+            return await _run_playback(
+                config, entry.query, args.debug, args.bot or entry.bot, args.start, opts
+            )
 
     query = " ".join(args.query).strip()
     if not query:
@@ -447,18 +1071,38 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 2
 
     config = load_config(require_credentials=True)
+    opts = build_play_options(args, config)
     bot_name = args.bot or config.bot
-    return await _run_playback(config, query, args.debug, bot_name, args.start)
+    with _instance_lock(config):
+        return await _run_playback(config, query, args.debug, bot_name, args.start, opts)
+
+
+@contextlib.contextmanager
+def _instance_lock(config: Config):
+    """Hold the single-instance lock while this process uses the session."""
+    lock = InstanceLock(config.config_dir / "tg-mpv.lock")
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _install_signal_handlers(loop: asyncio.AbstractEventLoop, task: "asyncio.Task") -> None:
     def _cancel() -> None:
         task.cancel()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    # Ctrl+C, kill, terminal closed, and Ctrl+Z. Ctrl+Z would otherwise
+    # leave a suspended process that keeps the Telegram session locked, so
+    # it is treated as "quit and clean up" instead.
+    names = ("SIGINT", "SIGTERM", "SIGHUP", "SIGTSTP")
+    for name in names:
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
         try:
             loop.add_signal_handler(sig, _cancel)
-        except NotImplementedError:
+        except (NotImplementedError, RuntimeError, ValueError):
             # e.g. on platforms without signal support in the event loop
             pass
 
@@ -492,6 +1136,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except InstanceLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 7
+    except sqlite3.OperationalError as exc:
+        # Session DB locked by something that is not holding our lock file
+        # (e.g. an older tg-mpv version still running).
+        print(
+            f"error: the Telegram session file is in use ({exc}).\n"
+            "Another tg-mpv process is probably still running. Find it with:\n"
+            "    pgrep -af tg-mpv\n"
+            "and stop it with:\n"
+            "    pkill -f tg-mpv",
+            file=sys.stderr,
+        )
+        return 7
     except TelegramAuthError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3

@@ -1,0 +1,43 @@
+--- tg_mpv/bot.py
++++ tg_mpv/bot.py
+@@ -323,24 +335,39 @@
+         buttons: list[BotButton] = []
+         button_message: Optional[Message] = None
+ 
++        subtitles: list[SubtitleInfo] = []
+         for m in messages:
+             info = extract_media_info(m)
+             if info is not None:
+                 media.append(info)
++            else:
++                sub = extract_subtitle_info(m)
++                if sub is not None:
++                    subtitles.append(sub)
+ 
+         # Buttons usually live on the last message that has any; later
+         # messages take priority as they represent the current UI state.
++        # Messages with clickable (callback) buttons win over messages that
++        # only carry URL buttons (ads such as "join our channel").
++        fallback: Optional[tuple[list[BotButton], Message]] = None
+         for m in messages:
+             btns = BotAdapter._extract_buttons(m)
+-            if btns:
++            if not btns:
++                continue
++            if any(b.selectable for b in btns):
+                 buttons = btns
+                 button_message = m
++            else:
++                fallback = (btns, m)
++        if button_message is None and fallback is not None:
++            buttons, button_message = fallback
+ 
+         return BotResult(
+             messages=messages,
+             text="\n".join(text_parts),
+             buttons=buttons,
+             media=media,
++            subtitles=subtitles,
+             _button_message=button_message,
+         )
+ 

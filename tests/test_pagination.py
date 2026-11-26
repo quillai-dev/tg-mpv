@@ -373,6 +373,75 @@ async def test_numeric_selection_after_multiple_load_more_pages(monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# Regression test: real @weeceebot search-results burst. Unlike every case
+# above, the FIRST page here already contains playable media (the video
+# messages) *and* a separate non-media message with a LOAD_MORE button, in
+# the very same burst -- exactly what @weeceebot sends for "mr robot".
+# Before the fix, cli._resolve_media checked `result.has_media` before ever
+# calling classify_buttons(), so this LOAD_MORE button was silently
+# dropped and "[n] Load more" never appeared.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_weeceebot_media_and_load_more_in_same_burst(monkeypatch):
+    load_more_msg = _msg(chat_id=1, msg_id=1010)
+
+    def video(i):
+        return MediaInfo(
+            message_id=100 + i, chat_id=1, document=object(),
+            mime="video/mp4", name=f"Mr.Robot S04E{i:02d}.mp4", size=1000,
+        )
+
+    page1_media = [video(i) for i in range(1, 11)]  # 10 results, as reported
+    page1 = BotResult(
+        messages=[],
+        text="عرض 10 من 46 نتيجة 🔍",
+        buttons=[BotButton(text="⬇️ تحميل المزيد", row=0, col=0)],
+        media=page1_media,
+        _button_message=load_more_msg,
+    )
+
+    page2_media = page1_media + [video(i) for i in range(11, 21)]  # +10, no dupes
+    page2 = BotResult(
+        messages=[],
+        text="عرض 20 من 46 نتيجة 🔍",
+        buttons=[BotButton(text="⬇️ تحميل المزيد", row=0, col=0)],
+        media=page2_media,
+        _button_message=load_more_msg,
+    )
+
+    adapter = FakeAdapter(load_more_result=page2, select_result_result=page2)
+
+    responses = iter(["n", "15"])  # load more, then pick item #15
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(responses))
+
+    media = await _resolve_media(adapter, page1, debug=False)
+
+    # The [n] Load more path must have actually been offered and clicked --
+    # this is the crux of the bug: it used to never be reachable at all.
+    assert adapter.load_more_calls == 1
+    # Item #15 in the accumulated, de-duplicated 20-item list.
+    assert media.name == "Mr.Robot S04E15.mp4"
+
+
+@pytest.mark.asyncio
+async def test_weeceebot_media_without_load_more_still_selects_directly(monkeypatch):
+    """Sanity check: when there is genuinely no further page (no LOAD_MORE
+    button at all), media-only results must still resolve without ever
+    prompting for pagination -- the original, simpler behavior."""
+    video = MediaInfo(
+        message_id=1, chat_id=1, document=object(), mime="video/mp4", name="Only.mp4", size=1
+    )
+    result = BotResult(messages=[], text="", buttons=[], media=[video], _button_message=None)
+    adapter = FakeAdapter(load_more_result=result, select_result_result=result)
+
+    media = await _resolve_media(adapter, result, debug=False)
+
+    assert media is video  # single item: returned with no prompt at all
+
+
+# --------------------------------------------------------------------------
 # 10: existing default @weeceebot behavior stays intact (single page, no
 # load-more button at all -- must not require pagination machinery).
 # --------------------------------------------------------------------------

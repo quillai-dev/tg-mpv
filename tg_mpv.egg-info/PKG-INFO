@@ -493,3 +493,26 @@ tg-mpv/
 ## License
 
 GPL-3.0-or-later — see [LICENSE](LICENSE) for the full text.
+
+## Extra features
+
+- **Load more**: in the video list type `n` to load the next page of results.
+- **Filter / sort**: `f 1080p`, `f S04`, `f` (clear), `s` (sort by size); or `--filter TEXT` / `--sort size`.
+- **Next episode**: after an episode ends tg-mpv offers the next one (`S04E12` -> `S04E13`).
+- **Resume**: positions are saved in `~/.config/tg-mpv/history.json`; you are offered "Resume from HH:MM:SS".
+- **Start position**: `--start 00:36:06` or `--start begin` (otherwise you are asked).
+- **History**: `tg-mpv --history` lists recent videos and replays one.
+- **Subtitles**: `.srt/.ass/.vtt` files sent by the bot are loaded into mpv (`--no-subs` to disable).
+- **Single instance**: a second tg-mpv gets a clear message instead of `database is locked`.
+- **Cleanup**: Ctrl+C / Ctrl+Z / closing the terminal stop mpv and release the session.
+- **Retries**: transient network errors are retried automatically.
+
+## Smarter features
+
+- **`tg-mpv --doctor`**: checks Python, libraries, mpv, API credentials, session, the bot, the lock and your saved data, and tells you how to fix each problem.
+- **`tg-mpv --continue`**: resumes the last unfinished video, or opens the next episode of the last finished one -- straight from the chat when it is in your catalog, without searching.
+- **Reworded searches**: if nothing is found, tg-mpv retries without the year/punctuation/episode tag and remembers the wording that worked.
+- **Quality preference**: `--quality 1080p`, `--max-size 2GB` (or `[preferences]` in `config.toml`). The best match is marked and chosen with Enter; `--auto` picks it automatically when the list is just one episode in several qualities.
+- **Skip intro**: a start time you type for an episode is offered as "Skip intro" for the next episodes of that series.
+- **Learns the bot**: how slow it usually is and which buttons mean "load more" (stored in `prefs.json`).
+- **`tg-mpv --config`**: creates `~/.config/tg-mpv/config.toml` with commented defaults and shows the effective settings.

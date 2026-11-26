@@ -1,0 +1,19 @@
+--- tg_mpv/cli.py
++++ tg_mpv/cli.py
+@@ -445,12 +624,11 @@
+             _print_debug_result(result)
+ 
+         # A response carrying playable media directly (no further button
+-        # navigation needed) ends the workflow immediately, regardless of
+-        # what stage of pagination we were in.
++        # navigation needed) ends the button workflow.
+         if result.has_media:
+-            if len(result.media) == 1:
+-                return result.media[0]
+-            return await _select_media(result.media)
++            pool = MediaPool(adapter)
++            pool.absorb(result)
++            return await _media_menu(pool, opts), pool
+ 
+         if not result.has_buttons and not accumulated:
+             raise BotError(

@@ -6,6 +6,7 @@ sensitive data (API hash, login codes, 2FA passwords, session bytes).
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import sys
 from contextlib import asynccontextmanager
@@ -115,6 +116,27 @@ async def status(config: Config) -> bool:
         await client.disconnect()
 
 
+async def _connect_with_retry(client: TelegramClient, attempts: int = 4) -> None:
+    """Connect to Telegram, retrying transient network failures with backoff."""
+    for attempt in range(1, attempts + 1):
+        try:
+            await client.connect()
+            return
+        except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
+            if attempt == attempts:
+                raise TelegramAuthError(
+                    f"Could not connect to Telegram ({type(exc).__name__}). "
+                    "Check your internet connection and try again."
+                ) from exc
+            delay = 2 ** (attempt - 1)
+            print(
+                f"Connection to Telegram failed; retrying in {delay}s "
+                f"({attempt}/{attempts - 1})...",
+                file=sys.stderr,
+            )
+            await asyncio.sleep(delay)
+
+
 @asynccontextmanager
 async def connected_client(config: Config) -> AsyncIterator[TelegramClient]:
     """Async context manager yielding a connected, authorized Telethon client."""
@@ -123,7 +145,7 @@ async def connected_client(config: Config) -> AsyncIterator[TelegramClient]:
             "Telegram session is not authorized.\nRun:\n    tg-mpv --login"
         )
     client = build_client(config)
-    await client.connect()
+    await _connect_with_retry(client)
     try:
         if not await client.is_user_authorized():
             raise TelegramAuthError(

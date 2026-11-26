@@ -44,7 +44,7 @@ from typing import Optional
 from telethon import TelegramClient, events
 from telethon.tl.types import Message, KeyboardButtonCallback, KeyboardButtonUrl
 
-from .media import MediaInfo, extract_media_info
+from .media import MediaInfo, SubtitleInfo, extract_media_info, extract_subtitle_info
 
 logger = logging.getLogger("tg_mpv.bot")
 
@@ -61,6 +61,22 @@ MAX_WAIT_SECS = 40.0
 
 class BotError(Exception):
     """Raised for bot-interaction failures (timeout, no response, etc)."""
+
+
+class NoResultsError(BotError):
+    """The bot answered (or stayed silent) but produced nothing playable or
+    selectable -- the caller may try a reworded query."""
+
+
+async def _retry(call, attempts: int = 3):
+    """Await `call()`, retrying transient network errors with backoff."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return await call()
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            if attempt == attempts:
+                raise
+            await asyncio.sleep(2 ** (attempt - 1))
 
 
 @dataclass(frozen=True)
@@ -89,6 +105,7 @@ class BotResult:
     text: str = ""
     buttons: list[BotButton] = field(default_factory=list)
     media: list[MediaInfo] = field(default_factory=list)
+    subtitles: list[SubtitleInfo] = field(default_factory=list)
     # The message that owns `buttons`, needed to click() them.
     _button_message: Optional[Message] = None
 
@@ -208,6 +225,12 @@ class BotAdapter:
         self._client = client
         self._bot_username = bot_username
         self._entity = None
+        # Learned per-bot behaviour (filled by the CLI from prefs.json):
+        #   first_useful_delay: typical seconds until the bot sends something useful
+        #   load_more_texts:    button labels that proved to be "load more"
+        self.profile: dict = {}
+        # Measured during the last burst (read back by the CLI to learn):
+        self.last_first_useful_delay: Optional[float] = None
 
     async def _get_entity(self):
         if self._entity is None:
@@ -260,7 +283,10 @@ class BotAdapter:
         """
         collected: list[Message] = []
         loop = asyncio.get_event_loop()
-        deadline = loop.time() + MAX_WAIT_SECS
+        started = loop.time()
+        deadline = started + MAX_WAIT_SECS
+        self.last_first_useful_delay = None
+        patient = self._patient_quiet_period()
 
         def _add(msg: Message) -> None:
             for i, old in enumerate(collected):
@@ -278,13 +304,29 @@ class BotAdapter:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            quiet = QUIET_PERIOD_SECS if self._is_useful(collected) else PATIENT_QUIET_PERIOD_SECS
+            useful = self._is_useful(collected)
+            if useful and self.last_first_useful_delay is None:
+                self.last_first_useful_delay = loop.time() - started
+            quiet = QUIET_PERIOD_SECS if useful else patient
             try:
                 _add(await asyncio.wait_for(queue.get(), timeout=min(quiet, remaining)))
             except asyncio.TimeoutError:
                 break
 
+        if self.last_first_useful_delay is None and self._is_useful(collected):
+            self.last_first_useful_delay = loop.time() - started
         return collected
+
+    def _patient_quiet_period(self) -> float:
+        """How long to keep waiting while only ads/notices have arrived.
+
+        Starts at PATIENT_QUIET_PERIOD_SECS and, once we have learned how
+        slow this particular bot usually is, adapts to ~2x that delay
+        (never below 4s or above 15s)."""
+        learned = self.profile.get("first_useful_delay")
+        if isinstance(learned, (int, float)) and learned > 0:
+            return max(4.0, min(15.0, learned * 2))
+        return PATIENT_QUIET_PERIOD_SECS
 
     @staticmethod
     def _extract_buttons(message: Message) -> list[BotButton]:
@@ -360,10 +402,10 @@ class BotAdapter:
         """Send a search query to the bot and collect its response burst."""
         entity = await self._get_entity()
         async with self._listen() as queue:
-            await self._client.send_message(entity, text)
+            await _retry(lambda: self._client.send_message(entity, text))
             messages = await self._drain(queue)
         if not messages:
-            raise BotError(
+            raise NoResultsError(
                 f"No response from {self._bot_username}. The bot may be offline "
                 "or the query produced no results."
             )
@@ -381,7 +423,7 @@ class BotAdapter:
             raise BotError("Cannot click a URL button; it is not a callback action.")
 
         async with self._listen() as queue:
-            await message.click(button.row, button.col)
+            await _retry(lambda: message.click(button.row, button.col))
             messages = await self._drain(queue)
         if not messages:
             # Some bots edit the existing message in place instead of
@@ -427,6 +469,9 @@ class BotAdapter:
         in the message text or a pagination-flavored callback payload.
         """
         if _RANGE_BUTTON_RE.match(button.text or ""):
+            return True
+
+        if (button.text or "").strip() in self.profile.get("load_more_texts", ()):
             return True
 
         normalized = _normalize_button_text(button.text)

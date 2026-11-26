@@ -10,9 +10,11 @@ credentials are NEVER read from the config file -- only from the environment
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 try:
     import tomllib  # Python 3.11+
@@ -35,6 +37,34 @@ DEFAULT_MPV = "mpv"
 
 class ConfigError(Exception):
     """Raised when required configuration is missing or invalid."""
+
+
+_SIZE_RE = re.compile(r"^\s*([\d.]+)\s*(b|kb|mb|gb|tb|k|m|g|t)?\s*$", re.IGNORECASE)
+_SIZE_UNITS = {"": 1, "b": 1, "k": 1024, "kb": 1024, "m": 1024**2, "mb": 1024**2,
+               "g": 1024**3, "gb": 1024**3, "t": 1024**4, "tb": 1024**4}
+
+
+def parse_size(value) -> int:
+    """Parse '2GB', '1500MB', '1.5g' or a bare number of GB (e.g. 2) to bytes."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        return int(float(value) * 1024**3)  # bare numbers are GB
+    m = _SIZE_RE.match(str(value))
+    if not m:
+        raise ConfigError(f"Invalid size {value!r}. Use e.g. 2GB or 1500MB.")
+    unit = (m.group(2) or "gb").lower()
+    return int(float(m.group(1)) * _SIZE_UNITS[unit])
+
+
+def parse_quality(value) -> Optional[int]:
+    """Parse '1080p' / '1080' / 1080 to 1080 (None when empty)."""
+    if value is None or value == "":
+        return None
+    m = re.fullmatch(r"\s*(\d{3,4})\s*p?\s*", str(value).lower())
+    if not m:
+        raise ConfigError(f"Invalid quality {value!r}. Use e.g. 1080p or 720p.")
+    return int(m.group(1))
 
 
 def _load_toml_defaults() -> dict:
@@ -62,6 +92,11 @@ class Config:
     mpv_bin: str = DEFAULT_MPV
     session_file: Path = field(default_factory=lambda: SESSION_FILE)
     config_dir: Path = field(default_factory=lambda: CONFIG_DIR)
+    # --- user preferences (config.toml [preferences] / env / CLI) ---
+    quality: Optional[int] = None  # preferred resolution, e.g. 1080
+    max_size: int = 0  # bytes; 0 = no limit
+    auto: bool = False  # auto-pick when the choice is unambiguous
+    no_subs: bool = False
 
 
 def load_config(require_credentials: bool = True) -> Config:
@@ -74,6 +109,9 @@ def load_config(require_credentials: bool = True) -> Config:
     toml_server = toml_data.get("server", {}) if isinstance(toml_data, dict) else {}
     toml_stream = toml_data.get("stream", {}) if isinstance(toml_data, dict) else {}
     toml_mpv = toml_data.get("mpv", {}) if isinstance(toml_data, dict) else {}
+    toml_prefs = toml_data.get("preferences", {}) if isinstance(toml_data, dict) else {}
+    if not isinstance(toml_prefs, dict):
+        toml_prefs = {}
 
     api_id_raw = os.environ.get("TG_MPV_API_ID")
     api_hash_raw = os.environ.get("TG_MPV_API_HASH")
@@ -121,6 +159,13 @@ def load_config(require_credentials: bool = True) -> Config:
         )
         host = "127.0.0.1"
 
+    quality = parse_quality(os.environ.get("TG_MPV_QUALITY", toml_prefs.get("quality")))
+    max_size = parse_size(os.environ.get("TG_MPV_MAX_SIZE", toml_prefs.get("max_size")))
+    auto_raw = os.environ.get("TG_MPV_AUTO", toml_prefs.get("auto", False))
+    auto = str(auto_raw).strip().lower() in ("1", "true", "yes", "on")
+    nosubs_raw = os.environ.get("TG_MPV_NO_SUBS", toml_prefs.get("no_subs", False))
+    no_subs = str(nosubs_raw).strip().lower() in ("1", "true", "yes", "on")
+
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     return Config(
@@ -132,4 +177,42 @@ def load_config(require_credentials: bool = True) -> Config:
         chunk_size=chunk_size,
         cache_secs=cache_secs,
         mpv_bin=mpv_bin,
+        session_file=SESSION_FILE,
+        config_dir=CONFIG_DIR,
+        quality=quality,
+        max_size=max_size,
+        auto=auto,
+        no_subs=no_subs,
     )
+
+
+CONFIG_TEMPLATE = """\
+# tg-mpv configuration (non-secret settings only).
+# Telegram API credentials stay in the environment: TG_MPV_API_ID / TG_MPV_API_HASH.
+
+[telegram]
+# bot = "@weeceebot"
+
+[preferences]
+# Preferred resolution. The video list highlights the best match (press Enter),
+# and with auto = true it is picked automatically when the choice is unambiguous
+# (same series and episode in several qualities).
+# quality = "1080p"
+# Prefer files not bigger than this when picking (e.g. "2GB", "1500MB").
+# max_size = "2GB"
+# auto = false
+# Never load subtitle files sent by the bot.
+# no_subs = false
+
+[mpv]
+# bin = "mpv"
+# cache_secs = 45
+"""
+
+
+def write_config_template() -> Path:
+    """Create config.toml with commented defaults if it does not exist."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+    return CONFIG_FILE

@@ -14,12 +14,22 @@ while probing/seeking.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections import OrderedDict
 from typing import AsyncIterator
 
 from telethon import TelegramClient
+from telethon.errors import RPCError
 
 from .media import MediaInfo
+
+logger = logging.getLogger("tg_mpv.stream")
+
+# Transient network failures are retried this many times (with backoff)
+# before the error is propagated to the HTTP layer.
+MAX_FETCH_RETRIES = 4
+RETRY_BASE_DELAY_SECS = 1.0
 
 # Telegram's minimum download chunk alignment.
 MIN_CHUNK_ALIGN = 4096
@@ -124,34 +134,55 @@ class TelegramMediaStreamer:
             # fall through to network fetch if we somehow came up short
             # (shouldn't normally happen).
 
-        async for raw_chunk in self._client.iter_download(
-            doc,
-            offset=offset,
-            request_size=chunk_size,
-            chunk_size=chunk_size,
-            limit=num_chunks,
-            file_size=self._media.size,
-        ):
-            chunk = bytes(raw_chunk)
-            self._cache.put(doc_id, offset, chunk)
-            offset += chunk_size
-
-            out = chunk
-            if skip:
-                if skip >= len(out):
-                    skip -= len(out)
-                    continue
-                out = out[skip:]
-                skip = 0
-
-            if yielded + len(out) > remaining:
-                out = out[: remaining - yielded]
-
-            if not out:
-                continue
-
-            yielded += len(out)
-            yield out
-
-            if yielded >= remaining:
+        attempt = 0
+        while True:
+            done_chunks = (offset - aligned_start) // chunk_size
+            if done_chunks >= num_chunks:
                 return
+            try:
+                async for raw_chunk in self._client.iter_download(
+                    doc,
+                    offset=offset,
+                    request_size=chunk_size,
+                    chunk_size=chunk_size,
+                    limit=num_chunks - done_chunks,
+                    file_size=self._media.size,
+                ):
+                    chunk = bytes(raw_chunk)
+                    self._cache.put(doc_id, offset, chunk)
+                    offset += chunk_size
+                    attempt = 0  # progress made: reset the retry budget
+
+                    out = chunk
+                    if skip:
+                        if skip >= len(out):
+                            skip -= len(out)
+                            continue
+                        out = out[skip:]
+                        skip = 0
+
+                    if yielded + len(out) > remaining:
+                        out = out[: remaining - yielded]
+
+                    if not out:
+                        continue
+
+                    yielded += len(out)
+                    yield out
+
+                    if yielded >= remaining:
+                        return
+                return
+            except (ConnectionError, OSError, asyncio.TimeoutError, RPCError) as exc:
+                attempt += 1
+                if attempt > MAX_FETCH_RETRIES:
+                    raise
+                delay = RETRY_BASE_DELAY_SECS * (2 ** (attempt - 1))
+                wait = getattr(exc, "seconds", None)  # FloodWaitError
+                if isinstance(wait, int) and 0 < wait <= 30:
+                    delay = wait
+                logger.warning(
+                    "Telegram download interrupted (%s); retry %d/%d in %.0fs",
+                    type(exc).__name__, attempt, MAX_FETCH_RETRIES, delay,
+                )
+                await asyncio.sleep(delay)
