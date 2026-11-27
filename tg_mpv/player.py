@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import shutil
 import signal
-import tempfile
+import threading
+import time
 from typing import Optional, Sequence
+
+from .platform_utils import IS_WINDOWS, make_ipc_endpoint, mpv_install_hint
 
 
 class MpvNotFoundError(Exception):
@@ -31,7 +33,7 @@ def resolve_mpv_binary(mpv_bin: str) -> str:
     if resolved is None:
         raise MpvNotFoundError(
             f"mpv was not found (looked for {mpv_bin!r} on PATH).\n"
-            "Install mpv or set MPV=/path/to/mpv"
+            + mpv_install_hint()
         )
     return resolved
 
@@ -68,8 +70,8 @@ class MpvPlayer:
         binary = resolve_mpv_binary(self._mpv_bin)
         self.position, self.duration, self.finished = 0.0, 0.0, False
 
-        ipc_dir = tempfile.mkdtemp(prefix="tg-mpv-")
-        ipc_path = os.path.join(ipc_dir, "mpv.sock")
+        # unix socket (Linux/macOS) or named pipe (Windows)
+        ipc_path, ipc_dir = make_ipc_endpoint()
 
         args = [
             binary,
@@ -90,21 +92,107 @@ class MpvPlayer:
         args.append(url)
 
         self._process = await asyncio.create_subprocess_exec(*args)
-        tracker = asyncio.ensure_future(self._track(ipc_path))
+        stop = threading.Event()
+        tracker: Optional["asyncio.Future"] = None
+        if IS_WINDOWS:
+            # asyncio's Windows loop cannot talk to named pipes: use a thread.
+            threading.Thread(
+                target=self._pipe_worker, args=(ipc_path, stop), daemon=True
+            ).start()
+        else:
+            tracker = asyncio.ensure_future(self._track(ipc_path))
         try:
             return await self._process.wait()
         except asyncio.CancelledError:
             await self.terminate()
             raise
         finally:
-            tracker.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await tracker
+            stop.set()
+            if tracker is not None:
+                tracker.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tracker
             await self.terminate()
-            shutil.rmtree(ipc_dir, ignore_errors=True)
+            if ipc_dir:
+                shutil.rmtree(ipc_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Position tracking over mpv's JSON IPC
+    # ------------------------------------------------------------------
+
+    def _apply_ipc_message(self, line: bytes) -> Optional[int]:
+        """Update position/duration/finished from one IPC line.
+        Returns the message's request_id (None for events/garbage)."""
+        try:
+            data = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("event") == "end-file":
+            if data.get("reason") == "eof":
+                self.finished = True
+            return None
+        req_id = data.get("request_id")
+        if data.get("error") == "success" and isinstance(data.get("data"), (int, float)):
+            if req_id == 1:
+                self.position = float(data["data"])
+            elif req_id == 2:
+                self.duration = float(data["data"])
+        return req_id if isinstance(req_id, int) else None
+
+    @staticmethod
+    def _poll_requests() -> bytes:
+        return b"".join(
+            (json.dumps({"command": ["get_property", prop], "request_id": rid}) + "\n").encode()
+            for rid, prop in ((1, "time-pos"), (2, "duration"))
+        )
+
+    def _poll_stream(self, stream, stop: "threading.Event", interval: float = 2.0) -> None:
+        """Blocking request/response loop over a duplex binary stream.
+
+        Used for Windows named pipes, where one synchronous handle must not
+        be read and written from different threads at once: each cycle sends
+        both requests, then reads until both replies arrived (events such as
+        end-file may arrive in between and are handled too)."""
+        while not stop.is_set():
+            stream.write(self._poll_requests())
+            flush = getattr(stream, "flush", None)
+            if flush:
+                flush()
+            pending = {1, 2}
+            while pending and not stop.is_set():
+                line = stream.readline()
+                if not line:
+                    return  # mpv closed the pipe: it exited
+                req_id = self._apply_ipc_message(line)
+                pending.discard(req_id)
+            stop.wait(interval)
+
+    def _pipe_worker(self, path: str, stop: "threading.Event", opener=open) -> None:
+        """Thread body: connect to the named pipe (retrying while mpv starts)
+        and poll until mpv exits. Failures only disable resume tracking."""
+        stream = None
+        for _ in range(50):  # ~10s for mpv to create the pipe
+            if stop.is_set():
+                return
+            try:
+                stream = opener(path, "r+b", buffering=0)
+                break
+            except OSError:
+                time.sleep(0.2)
+        if stream is None:
+            return
+        try:
+            self._poll_stream(stream, stop)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                stream.close()
 
     async def _track(self, ipc_path: str) -> None:
-        """Poll mpv over its IPC socket for position/duration/EOF."""
+        """Poll mpv over its unix socket for position/duration/EOF."""
         reader = writer = None
         for _ in range(50):  # wait up to ~10s for the socket to appear
             try:
@@ -117,9 +205,7 @@ class MpvPlayer:
 
         async def _poll() -> None:
             while True:
-                for req_id, prop in ((1, "time-pos"), (2, "duration")):
-                    msg = {"command": ["get_property", prop], "request_id": req_id}
-                    writer.write((json.dumps(msg) + "\n").encode())
+                writer.write(self._poll_requests())
                 await writer.drain()
                 await asyncio.sleep(2)
 
@@ -129,19 +215,7 @@ class MpvPlayer:
                 line = await reader.readline()
                 if not line:
                     break
-                try:
-                    data = json.loads(line)
-                except ValueError:
-                    continue
-                if data.get("event") == "end-file":
-                    if data.get("reason") == "eof":
-                        self.finished = True
-                    continue
-                if data.get("error") == "success" and isinstance(data.get("data"), (int, float)):
-                    if data.get("request_id") == 1:
-                        self.position = float(data["data"])
-                    elif data.get("request_id") == 2:
-                        self.duration = float(data["data"])
+                self._apply_ipc_message(line)
         except (OSError, asyncio.CancelledError):
             pass
         finally:

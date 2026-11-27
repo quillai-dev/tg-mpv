@@ -1,7 +1,8 @@
 """Configuration handling for tg-mpv.
 
 Configuration is sourced primarily from environment variables. An optional
-TOML file at ``~/.config/tg-mpv/config.toml`` may supply non-secret defaults
+TOML file at ``config.toml`` in the config directory (``~/.config/tg-mpv`` on
+Linux/macOS, ``%APPDATA%\\tg-mpv`` on Windows) may supply non-secret defaults
 (bot username, host, port, chunk size, cache seconds). Telegram API
 credentials are NEVER read from the config file -- only from the environment
 -- so they never end up written to disk by accident.
@@ -16,14 +17,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .platform_utils import default_config_dir, env_var_hint
+
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 
-XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser()
-CONFIG_DIR = XDG_CONFIG_HOME / "tg-mpv"
+# Linux/macOS: ~/.config/tg-mpv   Windows: %APPDATA%\\tg-mpv   (override: TG_MPV_CONFIG_DIR)
+CONFIG_DIR = default_config_dir()
 CONFIG_FILE = CONFIG_DIR / "config.toml"
 SESSION_FILE = CONFIG_DIR / "telegram.session"
 
@@ -121,8 +124,8 @@ def load_config(require_credentials: bool = True) -> Config:
             raise ConfigError(
                 "Telegram credentials are missing.\n"
                 "Run:\n"
-                "    export TG_MPV_API_ID=...\n"
-                "    export TG_MPV_API_HASH='...'\n\n"
+                f"    {env_var_hint('TG_MPV_API_ID', '...')}\n"
+                f"    {env_var_hint('TG_MPV_API_HASH', '...')}\n\n"
                 "You can obtain these at https://my.telegram.org/apps"
             )
         try:

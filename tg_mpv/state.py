@@ -17,10 +17,21 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
-try:  # POSIX only; on other platforms the lock is simply skipped.
+from .platform_utils import kill_hint
+
+try:  # Linux / macOS
     import fcntl
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+
+try:  # Windows
+    import msvcrt
+except ImportError:  # pragma: no cover - Linux / macOS
+    msvcrt = None  # type: ignore[assignment]
+
+# Windows locks a byte range; lock one far beyond the PID text we write at
+# the start of the file, so other processes can still read the PID.
+_WIN_LOCK_OFFSET = 1 << 20
 
 MAX_HISTORY = 100
 # Positions shorter than this are not worth resuming.
@@ -123,26 +134,47 @@ class InstanceLockError(Exception):
     def __init__(self, pid: Optional[int]) -> None:
         self.pid = pid
         who = f" (PID {pid})" if pid else ""
-        hint = f"\nClose it first, or run:  kill {pid}" if pid else ""
+        hint = f"\nClose it first, or run:  {kill_hint(pid)}" if pid else ""
         super().__init__(
             f"Another tg-mpv instance is already running{who} and is using the "
             f"Telegram session.{hint}"
         )
 
 
+def _try_lock(fh) -> None:
+    """Take a non-blocking exclusive lock on `fh` or raise OSError."""
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif msvcrt is not None:
+        fh.seek(_WIN_LOCK_OFFSET)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        fh.seek(0)
+
+
+def _unlock(fh) -> None:
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        fh.seek(_WIN_LOCK_OFFSET)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 class InstanceLock:
-    """Exclusive, auto-released (on process death) lock file."""
+    """Exclusive lock file, released automatically when the process dies.
+
+    Works on Linux/macOS (flock) and Windows (msvcrt byte-range lock). If
+    neither is available the lock is simply skipped."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
         self._fh = None
 
     def acquire(self) -> None:
-        if fcntl is None:  # pragma: no cover
+        if fcntl is None and msvcrt is None:  # pragma: no cover
             return
         fh = open(self._path, "a+")
         try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _try_lock(fh)
         except OSError:
             fh.seek(0)
             try:
@@ -160,7 +192,9 @@ class InstanceLock:
     def release(self) -> None:
         if self._fh is not None:
             try:
-                fcntl.flock(self._fh, fcntl.LOCK_UN)
+                _unlock(self._fh)
+            except OSError:
+                pass
             finally:
                 self._fh.close()
                 self._fh = None

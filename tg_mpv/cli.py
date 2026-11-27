@@ -47,6 +47,7 @@ from .media import (
     series_key_from_name,
 )
 from .doctor import run_doctor
+from .platform_utils import configure_console, find_process_hint, kill_hint, safe_filename
 from .player import MpvError, MpvNotFoundError, MpvPlayer
 from .server import StreamServer
 from .state import (
@@ -664,7 +665,7 @@ async def _download_subtitles(
 ) -> list[str]:
     paths: list[str] = []
     for sub in pick_subtitles(media, pool.subtitles):
-        target = os.path.join(tmpdir, os.path.basename(sub.name) or f"sub{sub.message_id}.srt")
+        target = os.path.join(tmpdir, safe_filename(sub.name, f"sub{sub.message_id}.srt"))
         try:
             got = await client.download_media(sub.document, file=target)
         except Exception as exc:  # subtitles are optional; never block playback
@@ -1124,6 +1125,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Be forgiving about a typo'd triple dash: ---start -> --start
     raw_args = ["--start" if a == "---start" else a for a in raw_args]
     args = parser.parse_args(raw_args)
+    configure_console()
 
     if args.version:
         print(f"tg-mpv {__version__}")
@@ -1145,9 +1147,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             f"error: the Telegram session file is in use ({exc}).\n"
             "Another tg-mpv process is probably still running. Find it with:\n"
-            "    pgrep -af tg-mpv\n"
+            f"    {find_process_hint()}\n"
             "and stop it with:\n"
-            "    pkill -f tg-mpv",
+            f"    {kill_hint(None)}",
             file=sys.stderr,
         )
         return 7

@@ -487,3 +487,23 @@ GPL-3.0-or-later — see [LICENSE](LICENSE) for the full text.
 - **Skip intro**: a start time you type for an episode is offered as "Skip intro" for the next episodes of that series.
 - **Learns the bot**: how slow it usually is and which buttons mean "load more" (stored in `prefs.json`).
 - **`tg-mpv --config`**: creates `~/.config/tg-mpv/config.toml` with commented defaults and shows the effective settings.
+
+## Platforms: Linux, macOS, Windows
+
+tg-mpv runs on all three. Install [mpv](https://mpv.io) and make sure it is on your `PATH` (or set `MPV` to its full path):
+
+| | install mpv | set your Telegram API values (from https://my.telegram.org/apps) |
+|---|---|---|
+| Linux | `sudo apt install mpv` / `sudo dnf install mpv` / `sudo pacman -S mpv` | `export TG_MPV_API_ID=...` and `export TG_MPV_API_HASH='...'` |
+| macOS | `brew install mpv` | same as Linux |
+| Windows | `winget install mpv` (or `scoop install mpv` / `choco install mpv`) | PowerShell: `setx TG_MPV_API_ID "..."` and `setx TG_MPV_API_HASH "..."`, then open a new terminal |
+
+Then `pip install .` and run `tg-mpv --doctor`. If the `tg-mpv` command is not found (common on Windows), use `python -m tg_mpv ...` instead.
+
+Where settings, session and history live:
+
+- Linux / macOS: `~/.config/tg-mpv` (or `$XDG_CONFIG_HOME/tg-mpv`)
+- Windows: `%APPDATA%\tg-mpv`
+- Any platform: set `TG_MPV_CONFIG_DIR` to choose another folder.
+
+Notes: on Windows, resume-position tracking talks to mpv through a named pipe; if that ever fails, playback still works and only "resume where I stopped" is skipped. `Ctrl+Z` handling is Linux/macOS only; on Windows use `Ctrl+C`.

@@ -10,7 +10,7 @@ import asyncio
 import importlib
 import json
 import os
-import platform
+import platform as _platform
 import shutil
 import subprocess
 import sys
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .config import CONFIG_FILE, Config
+from .platform_utils import IS_WINDOWS, env_var_hint, kill_hint, mpv_install_hint
 from .state import InstanceLock, InstanceLockError
 
 NETWORK_TIMEOUT_SECS = 15
@@ -47,10 +48,10 @@ def format_check(check: Check) -> str:
 
 
 def check_python() -> list[Check]:
-    ver = platform.python_version()
+    ver = _platform.python_version()
     if sys.version_info < (3, 10):
         return [Check("fail", "Python", ver, "Python 3.10 or newer is required.")]
-    return [Check("ok", "Python", ver)]
+    return [Check("ok", "Python", f"{ver} on {_platform.system()} {_platform.release()}")]
 
 
 def check_dependencies() -> list[Check]:
@@ -68,7 +69,7 @@ def check_mpv(config: Config) -> list[Check]:
     path = shutil.which(config.mpv_bin)
     if path is None:
         return [Check("fail", "mpv", f"{config.mpv_bin!r} not found on PATH",
-                      "Install mpv (e.g. sudo pacman -S mpv) or set MPV=/path/to/mpv")]
+                      mpv_install_hint())]
     try:
         out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10)
         first = (out.stdout or "").splitlines()[0] if out.stdout else path
@@ -79,7 +80,10 @@ def check_mpv(config: Config) -> list[Check]:
 
 def check_credentials() -> list[Check]:
     api_id, api_hash = os.environ.get("TG_MPV_API_ID"), os.environ.get("TG_MPV_API_HASH")
-    hint = "export TG_MPV_API_ID=... and TG_MPV_API_HASH=... (from https://my.telegram.org/apps)"
+    hint = (
+        f"{env_var_hint('TG_MPV_API_ID', '...')} and {env_var_hint('TG_MPV_API_HASH', '...')} "
+        "(values from https://my.telegram.org/apps)"
+    )
     if not api_id or not api_hash:
         return [Check("fail", "Telegram API credentials", "not set in the environment", hint)]
     if not api_id.isdigit():
@@ -103,8 +107,9 @@ def check_files(config: Config) -> list[Check]:
     if os.access(config.config_dir, os.W_OK):
         checks.append(Check("ok", "Config directory", str(config.config_dir)))
     else:
-        checks.append(Check("fail", "Config directory", f"{config.config_dir} is not writable",
-                            f"chmod u+w {config.config_dir}"))
+        fix = ("Check the folder's permissions" if IS_WINDOWS
+               else f"chmod u+w {config.config_dir}")
+        checks.append(Check("fail", "Config directory", f"{config.config_dir} is not writable", fix))
     checks.append(
         Check("ok", "config.toml", str(CONFIG_FILE) if CONFIG_FILE.exists()
               else "not created (using defaults; run: tg-mpv --config)")
@@ -191,7 +196,7 @@ async def run_doctor(config: Config, bot: str) -> int:
     except InstanceLockError as exc:
         pid = f" (PID {exc.pid})" if exc.pid else ""
         checks.append(Check("fail", "Single-instance lock", f"held by another tg-mpv{pid}",
-                            (f"kill {exc.pid}" if exc.pid else "pkill -f tg-mpv")))
+                            kill_hint(exc.pid)))
         checks.append(Check("warn", "Telegram checks", "skipped while the session is in use"))
     else:
         try:
