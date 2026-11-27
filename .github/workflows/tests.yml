@@ -26,3 +26,27 @@ jobs:
         run: |
           python -m tg_mpv --version
           tg-mpv --version
+
+  older-telethon:
+    name: older Telethon (1.44)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]" "telethon==1.44.0"
+      - run: python -m pytest -q
+
+  package:
+    name: build and check the package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check dist/*

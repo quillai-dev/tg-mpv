@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from telethon import TelegramClient, events
-from telethon.tl.types import Message, KeyboardButtonCallback, KeyboardButtonUrl
+from telethon.tl.types import Message
 
 from .media import MediaInfo, SubtitleInfo, extract_media_info, extract_subtitle_info
 
@@ -61,6 +61,17 @@ MAX_WAIT_SECS = 40.0
 
 class BotError(Exception):
     """Raised for bot-interaction failures (timeout, no response, etc)."""
+
+
+def _button_url(btn) -> Optional[str]:
+    """URL of a Telethon `MessageButton` if it is a link button, else None.
+
+    Uses the button's own `.url` property rather than isinstance checks on
+    Telethon's raw TL classes: those were renamed in newer Telethon releases
+    (KeyboardButtonUrl -> KeyboardInlineButton/InlineButtonTypeUrl), while
+    `MessageButton.url` / `.data` work across versions."""
+    url = getattr(btn, "url", None)
+    return url if isinstance(url, str) and url else None
 
 
 class NoResultsError(BotError):
@@ -267,7 +278,7 @@ class BotAdapter:
                 return True
             for row in (m.buttons or []):
                 for btn in row:
-                    if not isinstance(btn.button, KeyboardButtonUrl):
+                    if not _button_url(btn):
                         return True
         return False
 
@@ -335,13 +346,9 @@ class BotAdapter:
             return buttons
         for row_idx, row in enumerate(message.buttons):
             for col_idx, btn in enumerate(row):
-                is_url = isinstance(btn.button, KeyboardButtonUrl)
-                url = getattr(btn.button, "url", None) if is_url else None
-                data = (
-                    getattr(btn.button, "data", None)
-                    if isinstance(btn.button, KeyboardButtonCallback)
-                    else None
-                )
+                url = _button_url(btn)
+                is_url = bool(url)
+                data = getattr(btn, "data", None) if not is_url else None
                 buttons.append(
                     BotButton(
                         text=btn.text, row=row_idx, col=col_idx, is_url=is_url, url=url, data=data

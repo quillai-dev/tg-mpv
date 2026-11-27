@@ -469,3 +469,33 @@ async def test_default_weeceebot_single_page_still_works(monkeypatch):
     media = await _resolve_media(adapter, result, debug=False)
     assert media is final_media
     assert adapter.selected_option.button.text == "Movie 1"
+
+
+# --------------------------------------------------------------------------
+# Button handling must not depend on Telethon's raw TL button classes
+# (they were renamed in newer Telethon releases)
+# --------------------------------------------------------------------------
+
+
+def _fake_message_button(text, url=None, data=None):
+    # Only the public MessageButton surface: .text / .url / .data
+    return SimpleNamespace(text=text, url=url, data=data, button=object())
+
+
+def test_extract_buttons_uses_url_and_data_properties():
+    msg = SimpleNamespace(
+        buttons=[[_fake_message_button("join", url="https://t.me/x"),
+                  _fake_message_button("more", data=b"load_more")]]
+    )
+    link, cb = BotAdapter._extract_buttons(msg)
+    assert (link.is_url, link.url, link.selectable) == (True, "https://t.me/x", False)
+    assert (cb.is_url, cb.data, cb.selectable) == (False, b"load_more", True)
+
+
+def test_is_useful_ignores_url_only_buttons():
+    only_links = SimpleNamespace(media=None, buttons=[[_fake_message_button("ad", url="https://x")]])
+    with_callback = SimpleNamespace(
+        media=None, buttons=[[_fake_message_button("ad", url="https://x"), _fake_message_button("go", data=b"1")]]
+    )
+    assert BotAdapter._is_useful([only_links]) is False
+    assert BotAdapter._is_useful([with_callback]) is True
