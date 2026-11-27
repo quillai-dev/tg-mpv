@@ -81,7 +81,9 @@ def test_ipc_endpoint_falls_back_to_tmp_for_long_tempdir(tmp_path, monkeypatch):
 # -- hints --------------------------------------------------------------------
 
 def test_hints_per_platform():
-    assert "winget" in pu.mpv_install_hint("win32") and "mpv.exe" in pu.mpv_install_hint("win32")
+    win = pu.mpv_install_hint("win32")
+    assert "scoop install mpv" in win and "choco install mpvio" in win and "mpv.exe" in win
+    assert "--install-mpv" in win
     assert "brew install mpv" in pu.mpv_install_hint("darwin")
     assert "apt" in pu.mpv_install_hint("linux")
     assert pu.kill_hint(42, "win32") == "taskkill /PID 42 /F"

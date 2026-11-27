@@ -47,6 +47,7 @@ from .media import (
     series_key_from_name,
 )
 from .doctor import run_doctor
+from .installer import ensure_mpv, install_mpv
 from .platform_utils import configure_console, find_process_hint, kill_hint, safe_filename
 from .player import MpvError, MpvNotFoundError, MpvPlayer
 from .server import StreamServer
@@ -156,6 +157,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Continue the last unfinished video, or play the next episode of the last finished one",
     )
     parser.add_argument("--config", action="store_true", help="Create/show config.toml and the effective settings")
+    parser.add_argument(
+        "--install-mpv", dest="install_mpv", action="store_true",
+        help="Install mpv with your system's package manager (asks first)",
+    )
     parser.add_argument("--doctor", action="store_true", help="Check the setup and explain any problem")
     parser.add_argument("--history", action="store_true", help="Show recently watched videos and replay one")
     parser.add_argument("--version", action="store_true", help="Print version and exit")
@@ -1023,6 +1028,10 @@ async def _async_main(args: argparse.Namespace) -> int:
         _show_config(load_config(require_credentials=False))
         return 0
 
+    if args.install_mpv:
+        config = load_config(require_credentials=False)
+        return 0 if install_mpv(config) else 1
+
     if args.doctor:
         config = load_config(require_credentials=False)
         return await run_doctor(config, args.bot or config.bot)
@@ -1048,6 +1057,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             return 0
         else:
             opts.target_key = entry.key
+        ensure_mpv(config)
         with _instance_lock(config):
             return await _run_playback(
                 config, entry.query, args.debug, args.bot or entry.bot, opts.start, opts
@@ -1061,6 +1071,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         config = load_config(require_credentials=True)
         opts = build_play_options(args, config)
         opts.target_key = entry.key
+        ensure_mpv(config)
         with _instance_lock(config):
             return await _run_playback(
                 config, entry.query, args.debug, args.bot or entry.bot, args.start, opts
@@ -1074,6 +1085,7 @@ async def _async_main(args: argparse.Namespace) -> int:
     config = load_config(require_credentials=True)
     opts = build_play_options(args, config)
     bot_name = args.bot or config.bot
+    ensure_mpv(config)  # offers to install mpv when it is missing
     with _instance_lock(config):
         return await _run_playback(config, query, args.debug, bot_name, args.start, opts)
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 import tempfile
 import uuid
@@ -130,15 +131,51 @@ def make_ipc_endpoint(windows: Optional[bool] = None) -> tuple[str, Optional[str
 # --------------------------------------------------------------------------
 
 
+def mpv_install_command(
+    platform: Optional[str] = None, which=None, is_root: Optional[bool] = None
+) -> Optional[list[str]]:
+    """The command (argv list, never a shell string) that installs mpv with
+    a package manager found on this machine, or None if there is none.
+
+    * Windows: Scoop (``scoop install mpv``) or Chocolatey (``choco install mpvio``)
+    * macOS: Homebrew (``brew install mpv``)
+    * Linux: apt, dnf, pacman or zypper (through ``sudo`` unless already root)
+    """
+    plat = sys.platform if platform is None else platform
+    find = shutil.which if which is None else which
+    if plat == "win32":
+        if find("scoop"):
+            return ["scoop", "install", "mpv"]
+        if find("choco"):
+            return ["choco", "install", "mpvio", "-y"]
+        return None
+    if plat == "darwin":
+        return ["brew", "install", "mpv"] if find("brew") else None
+
+    root = (hasattr(os, "geteuid") and os.geteuid() == 0) if is_root is None else is_root
+    prefix = [] if root else (["sudo"] if find("sudo") else [])
+    for manager, args in (
+        ("apt-get", ["apt-get", "install", "-y", "mpv"]),
+        ("dnf", ["dnf", "install", "-y", "mpv"]),
+        ("pacman", ["pacman", "-S", "--needed", "mpv"]),
+        ("zypper", ["zypper", "install", "-y", "mpv"]),
+    ):
+        if find(manager):
+            return prefix + args
+    return None
+
+
 def mpv_install_hint(platform: Optional[str] = None) -> str:
     plat = sys.platform if platform is None else platform
     if plat == "win32":
-        return ("Install mpv (winget install mpv  /  scoop install mpv  /  choco install mpv), "
-                "make sure mpv.exe is on PATH, or set MPV=C:\\path\\to\\mpv.exe")
+        return ("Run: tg-mpv --install-mpv   (or: scoop install mpv  /  choco install mpvio, "
+                "or download from https://mpv.io/installation). "
+                "Make sure mpv.exe is on PATH, or set MPV=C:\\path\\to\\mpv.exe")
     if plat == "darwin":
-        return "Install mpv (brew install mpv) or set MPV=/path/to/mpv"
-    return ("Install mpv with your package manager (e.g. sudo apt install mpv / "
-            "sudo dnf install mpv / sudo pacman -S mpv) or set MPV=/path/to/mpv")
+        return "Run: tg-mpv --install-mpv   (or: brew install mpv), or set MPV=/path/to/mpv"
+    return ("Run: tg-mpv --install-mpv   (or install it with your package manager, e.g. "
+            "sudo apt install mpv / sudo dnf install mpv / sudo pacman -S mpv), "
+            "or set MPV=/path/to/mpv")
 
 
 def kill_hint(pid: Optional[int], platform: Optional[str] = None) -> str:

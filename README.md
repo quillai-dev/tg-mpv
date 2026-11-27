@@ -496,9 +496,11 @@ tg-mpv runs on all three. Install [mpv](https://mpv.io) and make sure it is on y
 |---|---|---|
 | Linux | `sudo apt install mpv` / `sudo dnf install mpv` / `sudo pacman -S mpv` | `export TG_MPV_API_ID=...` and `export TG_MPV_API_HASH='...'` |
 | macOS | `brew install mpv` | same as Linux |
-| Windows | `winget install mpv` (or `scoop install mpv` / `choco install mpv`) | PowerShell: `setx TG_MPV_API_ID "..."` and `setx TG_MPV_API_HASH "..."`, then open a new terminal |
+| Windows | `scoop install mpv` or `choco install mpvio` (or download from https://mpv.io/installation) | PowerShell: `setx TG_MPV_API_ID "..."` and `setx TG_MPV_API_HASH "..."`, then open a new terminal |
 
-Then `pip install .` and run `tg-mpv --doctor`. If the `tg-mpv` command is not found (common on Windows), use `python -m tg_mpv ...` instead.
+`pip install .` installs all the *Python* dependencies (telethon, aiohttp). mpv is a native program, so pip cannot install it -- instead run **`tg-mpv --install-mpv`**: it finds your package manager (Scoop/Chocolatey, Homebrew, apt/dnf/pacman/zypper), shows the exact command and runs it after you confirm. Starting a video without mpv installed offers the same thing automatically.
+
+Then run `tg-mpv --doctor` to check everything. If the `tg-mpv` command is not found (common on Windows), use `python -m tg_mpv ...` instead.
 
 Where settings, session and history live:
 
