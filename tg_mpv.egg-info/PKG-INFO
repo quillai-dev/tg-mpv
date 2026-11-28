@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: tg-mpv
-Version: 0.3.0
+Version: 0.3.1
 Summary: Stream Telegram videos (found via a Telegram bot) directly into mpv without downloading them first
 Author-email: Quillai Mohammed Eisa <quillai.dev@gmail.com>
 Maintainer-email: Quillai Mohammed Eisa <quillai.dev@gmail.com>

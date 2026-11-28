@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Fix: no more long `ClientConnectionResetError` traceback when mpv seeks or quits (the player hanging up is normal). Real streaming failures are now reported once, in one line.
+
 ## 0.3.1
 
 - Fix (resume): a stream cut by the network (mpv reports end-of-file mid-video) is no longer treated as "finished", so "Resume from ..." keeps working; a message explains what happened.

@@ -13,6 +13,7 @@ tests/test_media_detection.py
 tests/test_pagination.py
 tests/test_platform.py
 tests/test_range_parsing.py
+tests/test_resume.py
 tests/test_server_http.py
 tests/test_setup.py
 tests/test_smart.py

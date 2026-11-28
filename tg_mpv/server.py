@@ -113,6 +113,12 @@ class StreamServer:
         app.router.add_route("GET", STREAM_PATH, self._handle)
         app.router.add_route("HEAD", STREAM_PATH, self._handle)
 
+        # aiohttp prints a full traceback for every aborted request; the
+        # handler already reports real failures itself, so keep aiohttp quiet
+        # unless --debug asked for everything.
+        if not logging.getLogger("tg_mpv").isEnabledFor(logging.DEBUG):
+            logging.getLogger("aiohttp.server").setLevel(logging.CRITICAL)
+
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, host=self._host, port=self._port)
@@ -170,18 +176,33 @@ class StreamServer:
         if request.method == "HEAD":
             return response
 
+        chunks = self._streamer.iter_range(start, end)
         try:
-            async for chunk in self._streamer.iter_range(start, end):
-                await response.write(chunk)
-        except (ConnectionResetError, asyncio.CancelledError):
-            # Normal when mpv seeks (aborts an in-flight request) or the
-            # player exits mid-stream. Not an error.
-            logger.debug("Client disconnected mid-stream (start=%s end=%s)", start, end)
-            raise
-        except Exception:  # pragma: no cover - defensive
-            logger.exception("Error while streaming range %s-%s", start, end)
-            raise
-        else:
+            async for chunk in chunks:
+                try:
+                    await response.write(chunk)
+                except ConnectionError:
+                    # mpv closed the connection: normal when it seeks (it aborts
+                    # the in-flight request and opens a new one) or when it
+                    # exits. Not an error: print nothing, re-raise nothing.
+                    logger.debug("Client disconnected mid-stream (start=%s end=%s)", start, end)
+                    return response
             await response.write_eof()
+        except asyncio.CancelledError:
+            # aiohttp cancels the handler when the player closes the socket.
+            logger.debug("Request cancelled (start=%s end=%s)", start, end)
+            raise
+        except Exception as exc:
+            # A real failure on the Telegram side (including network errors that
+            # outlived the retries). Re-raise so the connection is dropped and
+            # mpv does not wait for bytes that will never come, but report it
+            # once, briefly.
+            logger.warning("Streaming bytes %s-%s failed: %s: %s", start, end, type(exc).__name__, exc)
+            logger.debug("Traceback for the failure above", exc_info=True)
+            raise
+        finally:
+            aclose = getattr(chunks, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
         return response

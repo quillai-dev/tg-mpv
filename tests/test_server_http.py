@@ -142,3 +142,65 @@ async def test_content_type_matches_mime(data):
         assert resp.headers["Content-Type"] == "video/x-matroska"
     finally:
         await client.close()
+
+
+class SlowStreamer(FakeStreamer):
+    """Yields many chunks slowly so the client can hang up mid-stream."""
+
+    async def iter_range(self, start: int, end: int):
+        import asyncio
+
+        pos = start
+        while pos < end:
+            nxt = min(pos + 1000, end)
+            yield self._data[pos:nxt]
+            pos = nxt
+            await asyncio.sleep(0.01)
+
+
+class FailingStreamer(FakeStreamer):
+    async def iter_range(self, start: int, end: int):
+        yield self._data[start:start + 10]
+        raise ConnectionError("telegram went away")
+
+
+@pytest.mark.asyncio
+async def test_client_hanging_up_mid_stream_prints_no_error(caplog):
+    """mpv aborts requests whenever it seeks or exits: that must be silent."""
+    import asyncio
+    import logging
+
+    big = bytes(range(256)) * 2000
+    caplog.set_level(logging.DEBUG)
+    logging.getLogger("aiohttp.server").setLevel(logging.NOTSET)
+    server = StreamServer(host="127.0.0.1", port=0, streamer=SlowStreamer(big))
+    url = await server.start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", int(url.rsplit(":", 1)[1].split("/")[0]))
+        writer.write(f"GET {STREAM_PATH} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\n\r\n".encode())
+        await writer.drain()
+        await reader.read(2000)  # some data has arrived...
+        writer.transport.abort()  # ...and the player hangs up
+        await asyncio.sleep(0.3)
+    finally:
+        await server.stop()
+    errors = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not errors, [r.getMessage() for r in errors]
+
+
+@pytest.mark.asyncio
+async def test_real_streaming_failure_is_reported_once_and_drops_connection(caplog):
+    import logging
+
+    import aiohttp
+
+    caplog.set_level(logging.WARNING)
+    client = await _make_client(FailingStreamer(bytes(range(256)) * 10))
+    try:
+        with pytest.raises(aiohttp.ClientError):
+            resp = await client.get(STREAM_PATH)
+            await resp.read()  # truncated body -> payload error
+    finally:
+        await client.close()
+    warnings = [r for r in caplog.records if r.name == "tg_mpv.server" and r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "telegram went away" in warnings[0].getMessage()
