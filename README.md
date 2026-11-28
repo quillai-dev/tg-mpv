@@ -26,6 +26,7 @@ Works on **Linux, macOS and Windows**.
 - **Next episode** offer when an episode ends; **resume** where you stopped; `--start 00:36:06`.
 - `--continue` picks up the last video (or the next episode) — from your catalog, no search needed.
 - **Quality preference** (`--quality 1080p`, `--max-size 2GB`, `--auto`).
+- **Download** a video instead of streaming it (`--download`): resumable, with progress.
 - **Subtitles** sent by the bot are loaded into mpv.
 - Smarter searching: retries with reworded queries and learns how your bot behaves.
 - `--doctor` diagnoses problems; `--install-mpv` installs mpv for you.
@@ -110,6 +111,8 @@ tg-mpv [options] "query"
 | `--auto` | Pick automatically when the list is just one episode in several qualities |
 | `--filter TEXT` / `--sort size` | Pre-filter or sort the list |
 | `--no-subs` | Do not load subtitles |
+| `--download` | Save the chosen video to disk instead of playing it (resumable) |
+| `--output-dir DIR` | Download folder (default `~/Downloads/tg-mpv`) |
 | `--continue` | Resume the last unfinished video, or open the next episode of the last finished one |
 | `--history` | Show recent videos and replay one |
 | `--setup` | Guided setup: credentials, bot, mpv (install + PATH), login |
@@ -154,6 +157,7 @@ Everything works from environment variables; a config file is optional (`tg-mpv 
 | `TG_MPV_MAX_SIZE` | — | Preferred maximum size, e.g. `2GB` |
 | `TG_MPV_AUTO` | `false` | Auto-pick when unambiguous |
 | `TG_MPV_NO_SUBS` | `false` | Never load subtitles |
+| `TG_MPV_DOWNLOAD_DIR` | `~/Downloads/tg-mpv` | Where `--download` saves videos |
 | `TG_MPV_HOST` / `TG_MPV_PORT` | `127.0.0.1` / `0` | Local server (host is forced to localhost) |
 | `TG_MPV_CHUNK_SIZE` | `524288` | Telegram request size in bytes |
 | `TG_MPV_CACHE_SECS` | `45` | mpv `--cache-secs` |
@@ -177,6 +181,9 @@ max_size = "2GB"
 auto = false
 no_subs = false
 
+[download]
+dir = "~/Videos/telegram"
+
 [mpv]
 cache_secs = 45
 # bin = "C:\\Users\\you\\scoop\\shims\\mpv.exe"   # written by --setup
@@ -199,6 +206,7 @@ next episode can be opened without a search) and `prefs.json` (what it learned a
 | `cli.py` | Arguments, menus, playback loop, next episode / resume |
 | `bot.py` | Talks to the bot: bursts of messages, buttons, "load more" |
 | `media.py` | Video/subtitle detection, episode and resolution helpers |
+| `download.py` | `--download`: resumable save to disk |
 | `server.py`, `stream.py` | Localhost Range server; Range → Telegram partial download, retries |
 | `player.py` | mpv process, position tracking, cleanup |
 | `state.py` | History, catalog, learned preferences, single-instance lock |

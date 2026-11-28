@@ -22,11 +22,13 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Sequence
 
 from . import __version__
 from .bot import BotAdapter, BotError, BotResult, NoResultsError, ResultOption, get_bot_adapter
 from .config import (
+    default_download_dir,
     Config,
     ConfigError,
     MissingCredentialsError,
@@ -48,6 +50,7 @@ from .media import (
     series_key_from_name,
 )
 from .doctor import run_doctor
+from .download import DownloadError, download_media
 from .installer import ensure_mpv, install_mpv
 from .setup_wizard import run_setup
 from .platform_utils import configure_console, find_process_hint, kill_hint, safe_filename
@@ -142,6 +145,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--sort", choices=["size", "none"], default="none", help="Sort the video list (default: as sent by the bot)"
     )
     parser.add_argument("--no-subs", action="store_true", help="Do not load subtitle files sent by the bot")
+    parser.add_argument(
+        "--download", action="store_true",
+        help="Save the chosen video to disk instead of playing it (resumable)",
+    )
+    parser.add_argument(
+        "--output-dir", default=None, metavar="DIR",
+        help="Folder for downloads (default: ~/Downloads/tg-mpv, or TG_MPV_DOWNLOAD_DIR)",
+    )
     parser.add_argument(
         "--quality", default=None, metavar="1080p",
         help="Preferred resolution; the best match is highlighted (press Enter) in the list",
@@ -291,8 +302,13 @@ async def _prompt_pagination_choice(
         print(f"Please enter a number between 1 and {len(options)}.")
 
 
+DOWNLOAD_CHOICE = "download"  # returned by _prompt_start_time instead of a start time
+
+
 async def _prompt_start_time(
-    resume: Optional[HistoryEntry] = None, skip_intro_secs: Optional[int] = None
+    resume: Optional[HistoryEntry] = None,
+    skip_intro_secs: Optional[int] = None,
+    allow_download: bool = True,
 ) -> tuple[Optional[str], Optional[int]]:
     """Ask where to start: resume point (if known), beginning, the remembered
     intro-skip point (if any) or a specific time.
@@ -314,7 +330,12 @@ async def _prompt_start_time(
         print(f"  [{len(options)}] Skip intro (start at {format_hms(skip_intro_secs)}, like last time)")
     options.append("time")
     print(f"  [{len(options)}] From a specific time")
+    if allow_download:
+        options.append("download")
+        print(f"  [{len(options)}] Download to disk instead")
     choice = options[await _prompt_index("Select: ", len(options))]
+    if choice == "download":
+        return DOWNLOAD_CHOICE, None
     if choice == "resume" and resume is not None:
         return format_hms(resume.position), None
     if choice == "begin":
@@ -358,6 +379,9 @@ class PlayOptions:
     quality: Optional[int] = None  # preferred resolution (1080, 720, ...)
     max_size: int = 0  # preferred maximum size in bytes (0 = none)
     auto: bool = False  # auto-pick when the choice is unambiguous
+    download: bool = False  # save to disk instead of playing
+    output_dir: Optional[str] = None  # download folder override
+    downloaded: bool = False  # the last video was saved, not played
 
 
 class MediaPool:
@@ -829,9 +853,12 @@ async def _play_one(
     """Play a single video. Returns (mpv exit code, finished-to-the-end)."""
     print(f"\nSelected: {media.name} ({media.size_human})")
 
+    opts.downloaded = False
     key = media_key(media)
     series = series_key_from_name(media.name) if media_episode(media) else ""
-    if start is not None:
+    if opts.download:
+        start_pos = DOWNLOAD_CHOICE
+    elif start is not None:
         start_pos = parse_start_time(start)
     else:
         saved = history.get(key)
@@ -841,6 +868,9 @@ async def _play_one(
         # the intro ends": remember it for the next episodes.
         if custom and series and prefs is not None and 0 < custom <= 600 and not (saved and saved.resumable):
             prefs.set_series_start(series, custom)
+    if start_pos == DOWNLOAD_CHOICE:
+        opts.downloaded = True
+        return await _download_one(config, client, media, pool, opts), False
     if start_pos:
         print(f"Starting at {start_pos}")
 
@@ -879,6 +909,32 @@ async def _play_one(
         return exit_code, player.finished
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def _download_one(config: Config, client, media: MediaInfo, pool: MediaPool, opts: PlayOptions) -> int:
+    """Save one video (and its subtitles) to the download folder. Returns an exit code."""
+    dest = Path(opts.output_dir).expanduser() if opts.output_dir else default_download_dir(config)
+    try:
+        saved = await download_media(client, media, dest, config.chunk_size)
+    except DownloadError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Could not write to {dest}: {exc}", file=sys.stderr)
+        return 1
+    if saved is None:
+        return 1
+    if not opts.no_subs:
+        tmpdir = tempfile.mkdtemp(prefix="tg-mpv-subs-")
+        try:
+            for i, sub in enumerate(await _download_subtitles(client, media, pool, tmpdir), start=1):
+                ext = os.path.splitext(sub)[1] or ".srt"
+                target = saved.with_suffix("")
+                name = f"{target.name}{ext}" if i == 1 else f"{target.name}.{i}{ext}"
+                shutil.move(sub, str(saved.with_name(name)))
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return 0
 
 
 def _start_seconds(start_pos: Optional[str]) -> float:
@@ -938,8 +994,11 @@ async def _run_playback(
             catalog.add_many(pool.media)
             if nxt is None:
                 return 0
-            if not await _confirm(f"\nPlay next episode: {nxt.name}?", default=finished):
+            verb = "Download" if opts.downloaded else "Play"
+            if not await _confirm(f"\n{verb} next episode: {nxt.name}?", default=finished or opts.downloaded):
                 return 0
+            if opts.downloaded:
+                opts.download = True
             media = nxt
 
 
@@ -1011,6 +1070,8 @@ def build_play_options(args: argparse.Namespace, config: Config) -> PlayOptions:
         quality=parse_quality(args.quality) if args.quality else config.quality,
         max_size=parse_size(args.max_size) if args.max_size else config.max_size,
         auto=bool(args.auto or config.auto),
+        download=bool(args.download),
+        output_dir=args.output_dir,
     )
 
 
@@ -1024,6 +1085,7 @@ def _show_config(config: Config) -> None:
     print(f"  max_size  = {format_size(config.max_size) if config.max_size else '(none)'}")
     print(f"  auto      = {config.auto}")
     print(f"  no_subs   = {config.no_subs}")
+    print(f"  downloads = {default_download_dir(config)}")
     print("Edit the file above to change them (command-line flags override it).")
 
 

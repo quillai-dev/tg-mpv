@@ -105,6 +105,7 @@ class Config:
     max_size: int = 0  # bytes; 0 = no limit
     auto: bool = False  # auto-pick when the choice is unambiguous
     no_subs: bool = False
+    download_dir: Optional[Path] = None  # where --download saves videos (None = default)
     credentials_source: str = ""  # "environment", "saved (--setup)" or ""
 
 
@@ -283,6 +284,12 @@ def load_config(require_credentials: bool = True) -> Config:
     nosubs_raw = os.environ.get("TG_MPV_NO_SUBS", toml_prefs.get("no_subs", False))
     no_subs = str(nosubs_raw).strip().lower() in ("1", "true", "yes", "on")
 
+    toml_download = toml_data.get("download", {}) if isinstance(toml_data, dict) else {}
+    if not isinstance(toml_download, dict):
+        toml_download = {}
+    dl_raw = os.environ.get("TG_MPV_DOWNLOAD_DIR") or toml_download.get("dir")
+    download_dir = Path(str(dl_raw)).expanduser() if dl_raw else None
+
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     return Config(
@@ -300,6 +307,7 @@ def load_config(require_credentials: bool = True) -> Config:
         max_size=max_size,
         auto=auto,
         no_subs=no_subs,
+        download_dir=download_dir,
         credentials_source=credentials_source,
     )
 
@@ -324,6 +332,10 @@ CONFIG_TEMPLATE = """\
 # Never load subtitle files sent by the bot.
 # no_subs = false
 
+[download]
+# Where --download saves videos (default: ~/Downloads/tg-mpv).
+# dir = "~/Videos/telegram"
+
 [mpv]
 # bin = "mpv"
 # cache_secs = 45
@@ -336,3 +348,8 @@ def write_config_template() -> Path:
     if not CONFIG_FILE.exists():
         CONFIG_FILE.write_text(CONFIG_TEMPLATE, encoding="utf-8")
     return CONFIG_FILE
+
+
+def default_download_dir(config: "Config") -> Path:
+    """Folder for downloaded videos."""
+    return config.download_dir or (Path.home() / "Downloads" / "tg-mpv")
