@@ -7,6 +7,7 @@ so they can be unit-tested for every platform from any machine.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import shutil
@@ -202,3 +203,112 @@ def env_var_hint(name: str, value: str, platform: Optional[str] = None) -> str:
     if plat == "win32":
         return f'setx {name} "{value}"   (then open a new terminal)'
     return f"export {name}='{value}'"
+
+
+# --------------------------------------------------------------------------
+# Finding mpv when it is installed but not on PATH, and putting it on PATH
+# --------------------------------------------------------------------------
+
+
+def common_mpv_locations(platform: Optional[str] = None, environ: Optional[dict] = None) -> list[str]:
+    """Places where mpv is usually installed (checked when it is not on PATH)."""
+    plat = sys.platform if platform is None else platform
+    env = os.environ if environ is None else environ
+    if plat == "win32":
+        home = env.get("USERPROFILE") or str(Path.home())
+        scoop = env.get("SCOOP") or ntpath.join(home, "scoop")
+        bases = [
+            ntpath.join(scoop, "shims", "mpv.exe"),
+            ntpath.join(scoop, "apps", "mpv", "current", "mpv.exe"),
+            ntpath.join(env.get("ChocolateyInstall", r"C:\ProgramData\chocolatey"), "bin", "mpv.exe"),
+            ntpath.join(env.get("ProgramFiles", r"C:\Program Files"), "mpv", "mpv.exe"),
+            ntpath.join(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "mpv", "mpv.exe"),
+            ntpath.join(env.get("LOCALAPPDATA", ntpath.join(home, "AppData", "Local")), "Programs", "mpv", "mpv.exe"),
+            ntpath.join(env.get("LOCALAPPDATA", ntpath.join(home, "AppData", "Local")), "mpv", "mpv.exe"),
+            r"C:\mpv\mpv.exe",
+            ntpath.join(home, "mpv", "mpv.exe"),
+        ]
+        return bases
+    if plat == "darwin":
+        return [
+            "/opt/homebrew/bin/mpv",
+            "/usr/local/bin/mpv",
+            "/Applications/mpv.app/Contents/MacOS/mpv",
+            "/opt/local/bin/mpv",
+        ]
+    return ["/usr/bin/mpv", "/usr/local/bin/mpv", "/snap/bin/mpv", "/var/lib/flatpak/exports/bin/io.mpv.Mpv"]
+
+
+def find_mpv_file(platform: Optional[str] = None, environ: Optional[dict] = None, exists=None) -> Optional[str]:
+    """First existing mpv executable among the usual install locations."""
+    check = os.path.isfile if exists is None else exists
+    for candidate in common_mpv_locations(platform, environ):
+        if check(candidate):
+            return candidate
+    return None
+
+
+def add_dir_to_path_value(current: str, directory: str, windows: Optional[bool] = None) -> Optional[str]:
+    """`current` PATH string with `directory` appended, or None if it is
+    already there (compared case-insensitively on Windows)."""
+    is_win = IS_WINDOWS if windows is None else windows
+    sep = ";" if is_win else ":"
+
+    def norm(p: str) -> str:
+        p = p.strip().strip('"').rstrip("\\/")
+        return p.lower() if is_win else p
+
+    parts = [p for p in (current or "").split(sep) if p.strip()]
+    if norm(directory) in {norm(p) for p in parts}:
+        return None
+    return sep.join(parts + [directory])
+
+
+def add_to_process_path(directory: str) -> None:
+    """Make `directory` visible to this process (and to mpv it launches)."""
+    new = add_dir_to_path_value(os.environ.get("PATH", ""), directory)
+    if new is not None:
+        os.environ["PATH"] = new
+
+
+def add_to_user_path_windows(directory: str, winreg_module=None, broadcast=None) -> bool:
+    """Append `directory` to the *user* PATH in the Windows registry
+    (HKCU\\Environment) and tell running programs about it.
+
+    Returns True when the registry was changed, False when it already
+    contained the directory. (``setx`` is deliberately not used: it silently
+    truncates PATH to 1024 characters.)"""
+    winreg = winreg_module
+    if winreg is None:
+        import winreg  # type: ignore[no-redef]  # Windows only
+
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE)
+    try:
+        try:
+            current, reg_type = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            current, reg_type = "", winreg.REG_EXPAND_SZ
+        new = add_dir_to_path_value(current, directory, windows=True)
+        if new is None:
+            return False
+        winreg.SetValueEx(key, "Path", 0, reg_type, new)
+    finally:
+        winreg.CloseKey(key)
+
+    if broadcast is None:
+        broadcast = _broadcast_environment_change
+    broadcast()
+    return True
+
+
+def _broadcast_environment_change() -> None:  # pragma: no cover - Windows only
+    """Tell Explorer/new terminals that environment variables changed."""
+    try:
+        import ctypes
+
+        HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG = 0xFFFF, 0x1A, 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000, None
+        )
+    except Exception:  # noqa: BLE001 - best effort
+        pass

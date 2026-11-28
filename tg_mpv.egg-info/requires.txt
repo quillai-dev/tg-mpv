@@ -4,3 +4,5 @@ aiohttp>=3.9
 [dev]
 pytest>=7.0
 pytest-asyncio>=0.23
+build>=1.0
+twine>=5.0

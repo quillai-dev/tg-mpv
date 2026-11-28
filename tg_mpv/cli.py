@@ -29,6 +29,7 @@ from .bot import BotAdapter, BotError, BotResult, NoResultsError, ResultOption, 
 from .config import (
     Config,
     ConfigError,
+    MissingCredentialsError,
     load_config,
     parse_quality,
     parse_size,
@@ -48,6 +49,7 @@ from .media import (
 )
 from .doctor import run_doctor
 from .installer import ensure_mpv, install_mpv
+from .setup_wizard import run_setup
 from .platform_utils import configure_console, find_process_hint, kill_hint, safe_filename
 from .player import MpvError, MpvNotFoundError, MpvPlayer
 from .server import StreamServer
@@ -157,6 +159,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Continue the last unfinished video, or play the next episode of the last finished one",
     )
     parser.add_argument("--config", action="store_true", help="Create/show config.toml and the effective settings")
+    parser.add_argument(
+        "--setup", action="store_true",
+        help="Guided first-time setup: API credentials, default bot, mpv, login",
+    )
     parser.add_argument(
         "--install-mpv", dest="install_mpv", action="store_true",
         help="Install mpv with your system's package manager (asks first)",
@@ -975,6 +981,26 @@ async def _pick_from_history(config: Config) -> Optional[HistoryEntry]:
             return entries[choice - 1]
 
 
+async def _config_with_credentials() -> Config:
+    """Load the config; if the Telegram credentials are missing and we are in
+    a terminal, offer the guided setup instead of just failing."""
+    try:
+        return load_config(require_credentials=True)
+    except MissingCredentialsError as exc:
+        if not (sys.stdin and sys.stdin.isatty()):
+            raise
+        print(str(exc).splitlines()[0])
+        try:
+            answer = input("Run the guided setup now? [Y/n]: ")
+        except (EOFError, KeyboardInterrupt):
+            answer = "n"
+        if answer.strip().lower() not in ("", "y", "yes", "ي", "نعم"):
+            raise
+        with _instance_lock(load_config(require_credentials=False)):
+            await run_setup()
+        return load_config(require_credentials=True)
+
+
 def build_play_options(args: argparse.Namespace, config: Config) -> PlayOptions:
     """Merge config-file preferences with command-line flags (flags win)."""
     return PlayOptions(
@@ -1006,8 +1032,12 @@ def format_size(num_bytes: int) -> str:
 
 
 async def _async_main(args: argparse.Namespace) -> int:
+    if args.setup:
+        with _instance_lock(load_config(require_credentials=False)):
+            return await run_setup()
+
     if args.login:
-        config = load_config(require_credentials=True)
+        config = await _config_with_credentials()
         with _instance_lock(config):
             await interactive_login(config)
         return 0
@@ -1037,7 +1067,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         return await run_doctor(config, args.bot or config.bot)
 
     if args.cont:
-        config = load_config(require_credentials=True)
+        config = await _config_with_credentials()
         history = HistoryStore(config.config_dir / "history.json")
         recent = history.recent(1)
         if not recent:
@@ -1068,7 +1098,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         entry = await _pick_from_history(config)
         if entry is None:
             return 0
-        config = load_config(require_credentials=True)
+        config = await _config_with_credentials()
         opts = build_play_options(args, config)
         opts.target_key = entry.key
         ensure_mpv(config)
@@ -1082,7 +1112,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         print("Usage: tg-mpv \"movie name\"\n\nRun `tg-mpv --help` for all options.", file=sys.stderr)
         return 2
 
-    config = load_config(require_credentials=True)
+    config = await _config_with_credentials()
     opts = build_play_options(args, config)
     bot_name = args.bot or config.bot
     ensure_mpv(config)  # offers to install mpv when it is missing

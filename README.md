@@ -55,37 +55,43 @@ only after you confirm. If you prefer to do it yourself:
 | macOS | `brew install mpv` |
 | Windows | `scoop install mpv` · `choco install mpvio` · or download from <https://mpv.io/installation> |
 
-Make sure `mpv` is on your `PATH`, or set `MPV` to its full path.
+`tg-mpv --setup` also finds mpv if it is installed but not on `PATH`, and fixes that. Otherwise set `MPV` to its full path.
 
 > If the `tg-mpv` command is not found (common on Windows), use `python -m tg_mpv ...`.
 
 ## Quick start
 
-**1. Get API credentials** at <https://my.telegram.org/apps> (an `api_id` and an `api_hash`) and set them:
-
-| Shell | Command |
-|---|---|
-| bash / zsh | `export TG_MPV_API_ID=123456` and `export TG_MPV_API_HASH='xxxxxxxx'` |
-| PowerShell / cmd | `setx TG_MPV_API_ID "123456"` and `setx TG_MPV_API_HASH "xxxxxxxx"`, then open a new terminal |
-
-Credentials are read **only** from the environment; they are never written to disk, logged or printed.
-
-**2. Log in once:**
+**One command does the whole setup:**
 
 ```bash
-tg-mpv --login
+tg-mpv --setup
 ```
 
-You are asked for your phone number, the code Telegram sends, and your 2FA password if enabled. Only the resulting
-session is stored. That session file **is a credential** (anyone holding it can act as your account) — treat it like an
-SSH private key. It is separate from Telegram Desktop; tg-mpv never touches Telegram Desktop's data.
+The wizard walks you through four steps (press Enter to keep a current value, `Ctrl+C` to stop; re-run any time):
 
-**3. Check everything and play:**
+1. **Telegram API credentials** — it explains how to get your own `api_id` and `api_hash` at
+   <https://my.telegram.org/apps>, opens the page, and saves what you type (the hash is hidden while typing).
+2. **Default bot** — which bot to ask for videos (written to `config.toml`).
+3. **mpv** — installs it with your package manager if missing (asks first), finds it if it is installed but not on
+   `PATH`, and on Windows adds its folder to your user `PATH`. Its full path is also recorded in `config.toml`
+   (`[mpv] bin`). Open a new terminal afterwards so Windows picks up the new `PATH`.
+4. **Log in** — phone number, the code Telegram sends, and your 2FA password if enabled.
+
+Then check everything and play:
 
 ```bash
 tg-mpv --doctor
 tg-mpv "movie name"
 ```
+
+Why your own credentials? Telegram requires every app to use the `api_id`/`api_hash` of its own developer account,
+and the hash is meant to stay private, so tg-mpv does not ship one. They are stored in `credentials.json` in the
+config directory (owner-only permissions on Linux/macOS; inside your user profile on Windows). **Treat that file and
+`telegram.session` like SSH keys** — anyone holding the session can act as your account. They are separate from
+Telegram Desktop, which tg-mpv never touches.
+
+Prefer environment variables? Set `TG_MPV_API_ID` and `TG_MPV_API_HASH` instead (they win over the saved file), then
+run `tg-mpv --login`.
 
 ## Usage
 
@@ -104,6 +110,7 @@ tg-mpv [options] "query"
 | `--no-subs` | Do not load subtitles |
 | `--continue` | Resume the last unfinished video, or open the next episode of the last finished one |
 | `--history` | Show recent videos and replay one |
+| `--setup` | Guided setup: credentials, bot, mpv (install + PATH), login |
 | `--doctor` | Check the setup and explain any problem |
 | `--config` | Create/show `config.toml` and the effective settings |
 | `--install-mpv` | Install mpv with your package manager (asks first) |
@@ -170,6 +177,7 @@ no_subs = false
 
 [mpv]
 cache_secs = 45
+# bin = "C:\\Users\\you\\scoop\\shims\\mpv.exe"   # written by --setup
 ```
 
 tg-mpv also keeps small JSON files there: `history.json` (resume positions), `catalog.json` (videos it has seen, so the
@@ -193,7 +201,7 @@ next episode can be opened without a search) and `prefs.json` (what it learned a
 | `player.py` | mpv process, position tracking, cleanup |
 | `state.py` | History, catalog, learned preferences, single-instance lock |
 | `config.py`, `platform_utils.py` | Settings and everything OS-specific |
-| `doctor.py`, `installer.py` | `--doctor` and `--install-mpv` |
+| `doctor.py`, `installer.py`, `setup_wizard.py` | `--doctor`, `--install-mpv`, `--setup` |
 
 Only the one selected video is ever served, and only at `127.0.0.1`. `Range` requests are validated (`416` for
 out-of-bounds, `400` for malformed); chunks are forwarded as they arrive, so memory stays flat for any file size.
@@ -202,7 +210,7 @@ out-of-bounds, `400` for malformed); chunks are forwarded as they arrive, so mem
 
 - The HTTP server binds **only** to `127.0.0.1`; it serves exactly one path for exactly one media object.
 - No `shell=True` / `os.system()` anywhere; mpv and the mpv installer are started with argument lists.
-- The Telegram session, API hash, login codes and 2FA password are never logged or printed (not even with `--debug`).
+- Credentials and the session live only in the config directory (owner-only file permissions where supported). The Telegram session, API hash, login codes and 2FA password are never logged or printed (not even with `--debug`).
 - The server and mpv are stopped when you quit, press `Ctrl+C`, or close the terminal.
 
 ## Troubleshooting
@@ -210,7 +218,7 @@ out-of-bounds, `400` for malformed); chunks are forwarded as they arrive, so mem
 Start with `tg-mpv --doctor`: it checks Python, libraries, mpv, credentials, the session, the bot and your saved data,
 and says how to fix each problem.
 
-- **"Telegram credentials are missing"** — set `TG_MPV_API_ID` and `TG_MPV_API_HASH` (see Quick start).
+- **"Telegram credentials are missing"** — run `tg-mpv --setup`.
 - **"Telegram session is not authorized"** — run `tg-mpv --login`.
 - **"mpv was not found"** — run `tg-mpv --install-mpv`, or set `MPV`.
 - **"Another tg-mpv instance is already running"** — only one tg-mpv can use the session at a time; close the other

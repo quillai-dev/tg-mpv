@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- **`tg-mpv --setup`**: guided first-time setup. Explains how to get your own Telegram `api_id`/`api_hash`
+  (opens the page), asks for the default bot, installs mpv if it is missing, puts mpv on PATH, and logs you in.
+- Credentials are saved privately (`credentials.json`, owner-only) so no environment variables are needed;
+  environment variables still take precedence.
+- mpv installed but not on PATH (typical on Windows) is now found automatically; on Windows its folder is added
+  to the user PATH (registry, not `setx`) and its full path is recorded in `config.toml` (`[mpv] bin`).
+- Commands that need credentials offer to run the setup instead of failing.
+
 ## 0.2.0
 
 - Video list: **load more** (`n`), **filter** (`f 1080p`, `f S04`) and **sort by size** (`s`).

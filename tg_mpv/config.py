@@ -10,6 +10,7 @@ credentials are NEVER read from the config file -- only from the environment
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -40,6 +41,10 @@ DEFAULT_MPV = "mpv"
 
 class ConfigError(Exception):
     """Raised when required configuration is missing or invalid."""
+
+
+class MissingCredentialsError(ConfigError):
+    """Telegram API credentials are not configured (env or ``--setup``)."""
 
 
 _SIZE_RE = re.compile(r"^\s*([\d.]+)\s*(b|kb|mb|gb|tb|k|m|g|t)?\s*$", re.IGNORECASE)
@@ -100,6 +105,108 @@ class Config:
     max_size: int = 0  # bytes; 0 = no limit
     auto: bool = False  # auto-pick when the choice is unambiguous
     no_subs: bool = False
+    credentials_source: str = ""  # "environment", "saved (--setup)" or ""
+
+
+# --------------------------------------------------------------------------
+# Credentials saved by `tg-mpv --setup`
+# --------------------------------------------------------------------------
+
+CREDENTIALS_NAME = "credentials.json"
+_API_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def validate_api_id(value: str) -> int:
+    text = (value or "").strip()
+    if not text.isdigit() or int(text) <= 0:
+        raise ConfigError("api_id must be a number (for example 1234567).")
+    return int(text)
+
+
+def validate_api_hash(value: str) -> str:
+    text = (value or "").strip()
+    if not _API_HASH_RE.match(text):
+        raise ConfigError("api_hash must be 32 hexadecimal characters (0-9, a-f).")
+    return text.lower()
+
+
+def load_saved_credentials(config_dir: Optional[Path] = None) -> Optional[tuple[int, str]]:
+    """The (api_id, api_hash) saved by ``tg-mpv --setup``, if any and valid."""
+    path = (config_dir or CONFIG_DIR) / CREDENTIALS_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return validate_api_id(str(data["api_id"])), validate_api_hash(str(data["api_hash"]))
+    except (OSError, ValueError, KeyError, TypeError, ConfigError):
+        return None
+
+
+def save_credentials(api_id: int, api_hash: str, config_dir: Optional[Path] = None) -> Path:
+    """Save credentials readable only by the current user (mode 0600).
+
+    The file is created with restrictive permissions from the start (never
+    world-readable, even briefly). On Windows the file lives in your user
+    profile (%APPDATA%), which other accounts cannot read by default."""
+    directory = config_dir or CONFIG_DIR
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = directory / CREDENTIALS_NAME
+    payload = json.dumps({"api_id": int(api_id), "api_hash": api_hash}, indent=1)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:  # e.g. Windows
+        pass
+    os.replace(tmp, path)
+    return path
+
+
+# --------------------------------------------------------------------------
+# Minimal config.toml editing (used by --setup)
+# --------------------------------------------------------------------------
+
+
+def _toml_literal(value: str) -> str:
+    """A TOML string for `value`; literal quoting keeps Windows paths intact."""
+    if "'" not in value and "\n" not in value:
+        return f"'{value}'"
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{escaped}"'
+
+
+def set_toml_value(path: Path, section: str, key: str, value: str) -> None:
+    """Set ``key = value`` inside ``[section]`` of a TOML file, keeping the
+    rest (and its comments) as is. Creates the file/section when missing and
+    uncomments a commented-out ``# key = ...`` placeholder when present."""
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = CONFIG_TEMPLATE.splitlines()
+    header = f"[{section}]"
+    new_line = f"{key} = {_toml_literal(value)}"
+
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == header), None)
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += [header, new_line]
+    else:
+        end = next(
+            (i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+            len(lines),
+        )
+        active = re.compile(rf"^\s*{re.escape(key)}\s*=")
+        commented = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
+        idx = next((i for i in range(start + 1, end) if active.match(lines[i])), None)
+        if idx is None:
+            idx = next((i for i in range(start + 1, end) if commented.match(lines[i])), None)
+        if idx is not None:
+            lines[idx] = new_line
+        else:
+            lines.insert(start + 1, new_line)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def load_config(require_credentials: bool = True) -> Config:
@@ -118,15 +225,22 @@ def load_config(require_credentials: bool = True) -> Config:
 
     api_id_raw = os.environ.get("TG_MPV_API_ID")
     api_hash_raw = os.environ.get("TG_MPV_API_HASH")
+    credentials_source = "environment" if (api_id_raw and api_hash_raw) else ""
+    if not credentials_source:
+        saved = load_saved_credentials()
+        if saved is not None:
+            api_id_raw, api_hash_raw = str(saved[0]), saved[1]
+            credentials_source = "saved (tg-mpv --setup)"
 
     if require_credentials:
         if not api_id_raw or not api_hash_raw:
-            raise ConfigError(
+            raise MissingCredentialsError(
                 "Telegram credentials are missing.\n"
-                "Run:\n"
+                "Run the guided setup:\n"
+                "    tg-mpv --setup\n\n"
+                "or set them yourself (values from https://my.telegram.org/apps):\n"
                 f"    {env_var_hint('TG_MPV_API_ID', '...')}\n"
-                f"    {env_var_hint('TG_MPV_API_HASH', '...')}\n\n"
-                "You can obtain these at https://my.telegram.org/apps"
+                f"    {env_var_hint('TG_MPV_API_HASH', '...')}"
             )
         try:
             api_id = int(api_id_raw)
@@ -186,12 +300,15 @@ def load_config(require_credentials: bool = True) -> Config:
         max_size=max_size,
         auto=auto,
         no_subs=no_subs,
+        credentials_source=credentials_source,
     )
 
 
 CONFIG_TEMPLATE = """\
 # tg-mpv configuration (non-secret settings only).
-# Telegram API credentials stay in the environment: TG_MPV_API_ID / TG_MPV_API_HASH.
+# Telegram API credentials are NOT stored here: use `tg-mpv --setup`
+# (saved in credentials.json, readable only by you) or the environment
+# variables TG_MPV_API_ID / TG_MPV_API_HASH.
 
 [telegram]
 # bot = "@weeceebot"

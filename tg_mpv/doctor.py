@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .config import CONFIG_FILE, Config
-from .platform_utils import IS_WINDOWS, env_var_hint, kill_hint, mpv_install_hint
+from .platform_utils import IS_WINDOWS, kill_hint, mpv_install_hint
 from .state import InstanceLock, InstanceLockError
 
 NETWORK_TIMEOUT_SECS = 15
@@ -78,17 +78,11 @@ def check_mpv(config: Config) -> list[Check]:
     return [Check("ok", "mpv", first)]
 
 
-def check_credentials() -> list[Check]:
-    api_id, api_hash = os.environ.get("TG_MPV_API_ID"), os.environ.get("TG_MPV_API_HASH")
-    hint = (
-        f"{env_var_hint('TG_MPV_API_ID', '...')} and {env_var_hint('TG_MPV_API_HASH', '...')} "
-        "(values from https://my.telegram.org/apps)"
-    )
-    if not api_id or not api_hash:
-        return [Check("fail", "Telegram API credentials", "not set in the environment", hint)]
-    if not api_id.isdigit():
-        return [Check("fail", "Telegram API credentials", "TG_MPV_API_ID must be a number", hint)]
-    return [Check("ok", "Telegram API credentials", "set")]
+def check_credentials(config: Config) -> list[Check]:
+    hint = "Run: tg-mpv --setup   (a guided setup; or set TG_MPV_API_ID and TG_MPV_API_HASH yourself)"
+    if not config.api_id or not config.api_hash:
+        return [Check("fail", "Telegram API credentials", "not configured", hint)]
+    return [Check("ok", "Telegram API credentials", config.credentials_source or "set")]
 
 
 def _json_state(path, what: str) -> Check:
@@ -187,7 +181,7 @@ async def run_doctor(config: Config, bot: str) -> int:
     checks += check_python()
     checks += check_dependencies()
     checks += check_mpv(config)
-    checks += check_credentials()
+    checks += check_credentials(config)
     checks += check_files(config)
 
     lock = InstanceLock(config.config_dir / "tg-mpv.lock")
