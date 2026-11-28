@@ -185,7 +185,9 @@ def test_poll_stream_reads_position_duration_and_eof():
     player = MpvPlayer("mpv", 10)
     stop = threading.Event()
     player._poll_stream(FakeMpvPipe(stop), stop, interval=0)
-    assert player.position == 61.5 and player.duration == 3000.0 and player.finished
+    # eof at 61s of 3000s is a cut stream, not a finished video
+    assert player.position == 61.5 and player.duration == 3000.0
+    assert player.ended_early and not player.finished
 
 
 def test_pipe_worker_retries_until_pipe_exists_then_polls(monkeypatch):

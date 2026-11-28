@@ -906,6 +906,11 @@ async def _play_one(
                     duration=player.duration or (media.duration or 0.0),
                     finished=player.finished,
                 )
+        if getattr(player, "ended_early", False):
+            print(
+                f"\nPlayback stopped early at {format_hms(player.position)} -- the connection to "
+                "Telegram was probably interrupted. Your position was saved; open the video again to resume."
+            )
         return exit_code, player.finished
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

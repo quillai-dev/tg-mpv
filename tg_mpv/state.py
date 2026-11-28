@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -86,15 +87,7 @@ class HistoryStore:
     def _save(self) -> None:
         self._entries.sort(key=lambda e: e.updated, reverse=True)
         del self._entries[MAX_HISTORY:]
-        tmp = self._path.with_suffix(".tmp")
-        try:
-            tmp.write_text(
-                json.dumps([asdict(e) for e in self._entries], ensure_ascii=False, indent=1),
-                encoding="utf-8",
-            )
-            os.replace(tmp, self._path)
-        except OSError:
-            pass  # history is a convenience; never crash because of it
+        _write_json(self._path, [asdict(e) for e in self._entries])
 
     def get(self, key: str) -> Optional[HistoryEntry]:
         for entry in self._entries:
@@ -212,13 +205,22 @@ def _read_json(path: Path, default):
         return default
 
 
-def _write_json(path: Path, data) -> None:
+_warned_paths: set = set()
+
+
+def _write_json(path: Path, data) -> bool:
+    """Atomically write compact JSON. Never raises; warns once per file on
+    failure (a silent failure would lose resume positions unnoticed)."""
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, path)
-    except OSError:
-        pass  # state is a convenience; never crash because of it
+        return True
+    except OSError as exc:
+        if str(path) not in _warned_paths:
+            _warned_paths.add(str(path))
+            print(f"warning: could not save {path}: {exc}", file=sys.stderr)
+        return False
 
 
 # --------------------------------------------------------------------------

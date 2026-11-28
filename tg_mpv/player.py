@@ -18,6 +18,11 @@ from typing import Optional, Sequence
 
 from .platform_utils import IS_WINDOWS, make_ipc_endpoint, mpv_install_hint
 
+# mpv reports "eof" both at the real end of the file and when the stream
+# stops early (a dropped connection). The video only counts as finished when
+# the position is this close to the end.
+EOF_TOLERANCE_SECS = 90.0
+
 
 class MpvNotFoundError(Exception):
     pass
@@ -53,7 +58,20 @@ class MpvPlayer:
         # Filled in during/after play():
         self.position: float = 0.0
         self.duration: float = 0.0
-        self.finished: bool = False
+        self._eof: bool = False  # mpv said "end of file"
+
+    @property
+    def finished(self) -> bool:
+        """Played to the end. An "eof" far from the end of a video whose
+        length is known is a dropped stream, not a finished video."""
+        if not self._eof:
+            return False
+        return self.duration <= 0 or self.position >= self.duration - EOF_TOLERANCE_SECS
+
+    @property
+    def ended_early(self) -> bool:
+        """mpv hit end-of-file well before the end (the stream was cut)."""
+        return self._eof and not self.finished
 
     async def play(
         self,
@@ -68,7 +86,7 @@ class MpvPlayer:
         binary cannot be located.
         """
         binary = resolve_mpv_binary(self._mpv_bin)
-        self.position, self.duration, self.finished = 0.0, 0.0, False
+        self.position, self.duration, self._eof = 0.0, 0.0, False
 
         # unix socket (Linux/macOS) or named pipe (Windows)
         ipc_path, ipc_dir = make_ipc_endpoint()
@@ -131,7 +149,15 @@ class MpvPlayer:
             return None
         if data.get("event") == "end-file":
             if data.get("reason") == "eof":
-                self.finished = True
+                self._eof = True
+            return None
+        if data.get("event") == "property-change":
+            value = data.get("data")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if data.get("name") == "time-pos":
+                    self.position = float(value)
+                elif data.get("name") == "duration":
+                    self.duration = float(value)
             return None
         req_id = data.get("request_id")
         if data.get("error") == "success" and isinstance(data.get("data"), (int, float)):
@@ -142,13 +168,22 @@ class MpvPlayer:
         return req_id if isinstance(req_id, int) else None
 
     @staticmethod
+    def _observe_requests() -> bytes:
+        """Ask mpv to push every change of position/duration (no polling, so
+        the saved position is never older than a moment)."""
+        return b"".join(
+            (json.dumps({"command": ["observe_property", rid, prop]}) + "\n").encode()
+            for rid, prop in ((1, "time-pos"), (2, "duration"))
+        )
+
+    @staticmethod
     def _poll_requests() -> bytes:
         return b"".join(
             (json.dumps({"command": ["get_property", prop], "request_id": rid}) + "\n").encode()
             for rid, prop in ((1, "time-pos"), (2, "duration"))
         )
 
-    def _poll_stream(self, stream, stop: "threading.Event", interval: float = 2.0) -> None:
+    def _poll_stream(self, stream, stop: "threading.Event", interval: float = 1.0) -> None:
         """Blocking request/response loop over a duplex binary stream.
 
         Used for Windows named pipes, where one synchronous handle must not
@@ -203,14 +238,9 @@ class MpvPlayer:
         if reader is None or writer is None:
             return
 
-        async def _poll() -> None:
-            while True:
-                writer.write(self._poll_requests())
-                await writer.drain()
-                await asyncio.sleep(2)
-
-        poller = asyncio.ensure_future(_poll())
         try:
+            writer.write(self._observe_requests())
+            await writer.drain()
             while True:
                 line = await reader.readline()
                 if not line:
@@ -219,7 +249,6 @@ class MpvPlayer:
         except (OSError, asyncio.CancelledError):
             pass
         finally:
-            poller.cancel()
             with contextlib.suppress(Exception):
                 writer.close()
 

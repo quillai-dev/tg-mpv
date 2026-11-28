@@ -2,6 +2,10 @@
 
 ## 0.3.0
 
+- Fix (resume): a stream cut by the network (mpv reports end-of-file mid-video) is no longer treated as "finished", so "Resume from ..." keeps working; a message explains what happened.
+- Resume position is now pushed by mpv (`observe_property`) instead of polled every 2s.
+- A failed write of history/catalog/preferences now prints a warning (once) instead of failing silently; state files are written compactly.
+
 - **`tg-mpv --setup`**: guided first-time setup. Explains how to get your own Telegram `api_id`/`api_hash`
   (opens the page), asks for the default bot, installs mpv if it is missing, puts mpv on PATH, and logs you in.
 - Credentials are saved privately (`credentials.json`, owner-only) so no environment variables are needed;
