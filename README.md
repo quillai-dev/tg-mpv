@@ -11,6 +11,8 @@
 tg-mpv "movie name"
 ```
 
+(or just run `tg-mpv` and type the name when asked)
+
 tg-mpv signs in to Telegram as *your own account*, asks the bot, lets you pick a result, and starts a tiny
 localhost-only HTTP server that turns mpv's `Range` requests into partial Telegram downloads. mpv plays and seeks
 freely; only the bytes you actually watch are fetched.

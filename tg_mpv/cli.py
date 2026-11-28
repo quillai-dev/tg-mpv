@@ -1109,6 +1109,8 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     query = " ".join(args.query).strip()
     if not query:
+        query = _ask_for_query()
+    if not query:
         print("Usage: tg-mpv \"movie name\"\n\nRun `tg-mpv --help` for all options.", file=sys.stderr)
         return 2
 
@@ -1118,6 +1120,18 @@ async def _async_main(args: argparse.Namespace) -> int:
     ensure_mpv(config)  # offers to install mpv when it is missing
     with _instance_lock(config):
         return await _run_playback(config, query, args.debug, bot_name, args.start, opts)
+
+
+def _ask_for_query() -> str:
+    """When tg-mpv is started without a query in a terminal, ask for it.
+    Returns "" if there is no terminal, the input ends, or nothing is typed."""
+    if not (sys.stdin and sys.stdin.isatty()):
+        return ""
+    try:
+        return input("What do you want to watch? ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
 
 
 @contextlib.contextmanager

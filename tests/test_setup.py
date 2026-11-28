@@ -425,3 +425,23 @@ async def test_doctor_reports_saved_credentials(home, capsys):
     conf = load_config(require_credentials=False)
     await run_doctor(conf, "@wecmbot")
     assert "[ OK ] Telegram API credentials: saved" in capsys.readouterr().out
+
+
+# -- asking for the query when none is given -------------------------------------
+
+def test_ask_for_query_in_terminal(monkeypatch):
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda p="": "  Mr Robot ")
+    assert cli._ask_for_query() == "Mr Robot"
+
+
+def test_ask_for_query_without_terminal_or_on_eof(monkeypatch):
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
+    assert cli._ask_for_query() == ""
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+
+    def eof(p=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    assert cli._ask_for_query() == ""

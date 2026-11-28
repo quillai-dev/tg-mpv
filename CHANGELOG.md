@@ -8,6 +8,7 @@
   environment variables still take precedence.
 - mpv installed but not on PATH (typical on Windows) is now found automatically; on Windows its folder is added
   to the user PATH (registry, not `setx`) and its full path is recorded in `config.toml` (`[mpv] bin`).
+- Running `tg-mpv` with no query in a terminal now asks what you want to watch.
 - Commands that need credentials offer to run the setup instead of failing.
 
 ## 0.2.0
