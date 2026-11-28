@@ -19,6 +19,18 @@ freely; only the bytes you actually watch are fetched.
 
 Works on **Linux, macOS and Windows**.
 
+## How it looks
+
+Search, pick a video, and choose where to start. If you stopped this video earlier, the first choice is **Resume**:
+
+![Search results and the start menu](https://raw.githubusercontent.com/quillai-dev/tg-mpv/main/docs/images/select.png)
+
+mpv then opens and playback continues from where you stopped (here at 00:01:13):
+
+![mpv playing from the resume point](https://raw.githubusercontent.com/quillai-dev/tg-mpv/main/docs/images/playing.png)
+
+Pick `Download to disk instead` to save the video (resumable) instead of playing it.
+
 ## Features
 
 - Streams straight into mpv — seeking works, nothing is saved to disk.
