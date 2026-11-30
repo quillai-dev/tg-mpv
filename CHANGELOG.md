@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3
+
+- Fix: subscription / VIP / payment / ad / "close" buttons sent by a bot are no longer offered as results (and never clicked). Result titles such as "Star Wars" or "Upgrade" are not affected.
+- When a bot answers with link cards ("click here to watch") instead of video files, tg-mpv now says so and lists the links, instead of showing the bot's ads as results.
+- `--debug` prints the links found in the bot's messages.
+
 ## 0.3.2
 
 - Fix: no more long `ClientConnectionResetError` traceback when mpv seeks or quits (the player hanging up is normal). Real streaming failures are now reported once, in one line.

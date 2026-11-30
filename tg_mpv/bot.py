@@ -74,6 +74,54 @@ def _button_url(btn) -> Optional[str]:
     return url if isinstance(url, str) and url else None
 
 
+# Buttons that are not results: purchases, upgrades, ads and "close". Clicking
+# them is pointless at best, and a payment prompt at worst, so they are never
+# offered to the user.
+_PROMO_RE = re.compile(
+    # Narrow on purpose: result buttons are often movie titles ("Star Wars",
+    # "Upgrade", "Pay It Forward"), which must never be hidden.
+    r"\bvip\b|subscri|purchase|donat|upgrade\s+to|buy\s+now|pay\s+with|\b\d+\s*stars?\b"
+    r"|اشتراك|ترقية|ارتقاء|ادفع|شراء|تبرع|بريميوم|بدون\s+إعلانات|بدون\s+اعلانات"
+    r"|\d+\s*(?:نجمة|نجوم)|(?:نجمة|نجوم)\s*\d+",
+    re.IGNORECASE,
+)
+_DISMISS_RE = re.compile(r"^[\W_]*(close|cancel|dismiss|إغلاق|اغلاق|إلغاء|الغاء)[\W_]*$", re.IGNORECASE)
+
+
+def is_promo_button(text: str) -> bool:
+    """A subscription / upgrade / payment / ad button, or a plain "close"."""
+    text = text or ""
+    return bool(_PROMO_RE.search(text) or _DISMISS_RE.match(text))
+
+
+def link_cards(messages) -> list[tuple[str, str]]:
+    """(title, url) of the links carried by the bot's non-video messages.
+
+    Some bots answer with "cards" -- a picture, a description and a
+    "click here to watch" link -- instead of sending the video itself.
+    Returns an empty list for bots that send videos."""
+    cards: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for m in messages:
+        if extract_media_info(m) is not None:
+            continue
+        getter = getattr(m, "get_entities_text", None)
+        if getter is None:
+            continue
+        try:
+            found = getter()
+        except Exception:  # noqa: BLE001 - purely informational
+            continue
+        text = (getattr(m, "message", "") or "").strip()
+        title = next((ln.strip() for ln in text.splitlines() if ln.strip()), "(no title)")
+        for entity, entity_text in found:
+            url = getattr(entity, "url", None) or (entity_text if entity_text.startswith("http") else None)
+            if url and url not in seen:
+                seen.add(url)
+                cards.append((title[:60], url))
+    return cards
+
+
 class NoResultsError(BotError):
     """The bot answered (or stayed silent) but produced nothing playable or
     selectable -- the caller may try a reworded query."""
@@ -529,7 +577,7 @@ class BotAdapter:
         load_more: Optional[ResultOption] = None
 
         for button in result.buttons:
-            if not button.selectable:
+            if not button.selectable or is_promo_button(button.text):
                 continue
             option = ResultOption(
                 identity=(message.chat_id, message.id, button.row, button.col),

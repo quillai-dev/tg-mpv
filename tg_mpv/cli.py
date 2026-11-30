@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from . import __version__
-from .bot import BotAdapter, BotError, BotResult, NoResultsError, ResultOption, get_bot_adapter
+from .bot import BotAdapter, BotError, BotResult, NoResultsError, ResultOption, get_bot_adapter, is_promo_button, link_cards
 from .config import (
     default_download_dir,
     Config,
@@ -206,6 +206,24 @@ def _configure_logging(debug: bool) -> None:
 # --------------------------------------------------------------------------
 
 
+def _no_video_message(result: BotResult) -> str:
+    """Why nothing playable was found, with whatever the bot did send."""
+    lines = ["No playable video was found in the bot response."]
+    hidden = [b.text for b in result.buttons if b.selectable and is_promo_button(b.text)]
+    cards = link_cards(result.messages)
+    if cards:
+        lines.append(
+            f"The bot answered with {len(cards)} link(s) instead of video files "
+            "(tg-mpv cannot open those yet):"
+        )
+        for title, url in cards[:5]:
+            lines.append(f"  - {title}\n    {url}")
+    if hidden:
+        lines.append(f"({len(hidden)} subscription/ad/close button(s) from the bot were ignored.)")
+    lines.append('Try:\n    tg-mpv --debug "query"')
+    return "\n".join(lines)
+
+
 def _print_debug_result(result: BotResult) -> None:
     from .media import extract_media_info
 
@@ -217,6 +235,8 @@ def _print_debug_result(result: BotResult) -> None:
         print(f"date: {msg.date}")
         text = (getattr(msg, "message", "") or "").strip()
         print(f"text: {text!r}")
+        for title, url in link_cards([msg]):
+            print(f"link: {url}   (in a message titled {title!r})")
         print()
 
         info: Optional[MediaInfo] = extract_media_info(msg)
@@ -628,10 +648,7 @@ async def _resolve_media_with_pool(
             return await _media_menu(pool, opts), pool
 
         if not result.has_buttons and not accumulated:
-            raise fail(
-                "No playable video was found in the bot response.\n"
-                'Try:\n    tg-mpv --debug "query"'
-            )
+            raise fail(_no_video_message(result))
 
         if result.has_buttons:
             selectable, load_more = adapter.classify_buttons(result)
@@ -644,10 +661,7 @@ async def _resolve_media_with_pool(
                 accumulated.append(option)
 
         if not accumulated:
-            raise fail(
-                "No playable video was found in the bot response.\n"
-                'Try:\n    tg-mpv --debug "query"'
-            )
+            raise fail(_no_video_message(result))
 
         action, index = await _prompt_pagination_choice(accumulated, has_more=load_more is not None)
 
